@@ -17,9 +17,9 @@ const waitForSlot=gate=>Promise.race([gate.promise,new Promise((_,reject)=>Abort
 const loginToken='offline-tests-only-not-a-deployment-token'
 const endpoint='https://gateway.example.test/v1/responses'
 async function fixture(t) {
-  const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web'),env=join(directory,'.env')
-  mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>');writeFileSync(env,'NEWAPI_API_KEY=\n')
-  const calls=[];let dispatch=success,instance,session
+  const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web')
+  mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
+  const calls=[];let env={},dispatch=success,instance,session
   const start=async()=>{instance=createApp({directory,dist,loginToken,config:()=>readConfig(env),concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
     assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch()
   })});instance.resume()
@@ -31,7 +31,7 @@ async function fixture(t) {
   const get=async()=>(await call('GET','/api/state')).json()
   const idle=async()=>{const until=Date.now()+3000;do{const s=await get();if(!s.jobs.some(j=>j.status!=='failed'))return s;await new Promise(r=>setTimeout(r,5))}while(Date.now()<until);throw Error('queue did not settle')}
   const put=async(axis,id,data)=>{const r=await call('PUT',`/api/assets/${axis}/${id}`,data);assert.equal(r.statusCode,200,r.body);return r.json()}
-  return {directory,calls,call,get,idle,put,token:(limit)=>writeFileSync(env,`NEWAPI_RESPONSES_URL=${endpoint}\nNEWAPI_API_KEY=unit-test-only\n${limit===undefined?'':`NEWAPI_MAX_CONCURRENCY=${limit}\n`}`),respond:fn=>{dispatch=fn},restart:async(prep)=>{await instance.app.close();prep?.();await start()},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
+  return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},respond:fn=>{dispatch=fn},restart:async(prep)=>{await instance.app.close();prep?.();await start()},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
 }
 
 test('共享登录覆盖首页、接口和原图；反向代理同源登录，退出立即撤销会话',async t=>{
@@ -124,10 +124,8 @@ for(const limit of [4,2])test(`并行上限 ${limit}：饱和时排队，释放�
   await f.restart();assert.equal((await f.get()).instruction,'按新的绘制要求');await f.post([pairs[1]]);await f.idle();assert.match(f.calls.at(-1).input[0].content[0].text,/^按新的绘制要求\n/)
 })
 
-test('并行上限只能是正整数',t=>{
-  const dir=mkdtempSync(join(tmpdir(),'draw-concurrency-')),file=join(dir,'.env')
-  t.after(()=>rmSync(dir,{recursive:true,force:true}))
-  for(const v of ['','0','-1','1.5','NaN','9007199254740992']){writeFileSync(file,`NEWAPI_MAX_CONCURRENCY=${v}`);assert.throws(()=>readConcurrency(file),/正整数/)}
+test('并行上限只能是正整数',()=>{
+  for(const v of ['','0','-1','1.5','NaN','9007199254740992'])assert.throws(()=>readConcurrency({NEWAPI_MAX_CONCURRENCY:v}),/正整数/)
 })
 
 test('队列详情绑定当次输入：等待、失败、完成及重启后仍可核对请求原文、图片顺序和模型',async t=>{

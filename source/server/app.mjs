@@ -126,7 +126,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   app.post('/api/jobs',async(req,reply)=>{
     const {pairs,missingOnly}=req.body??{}
     if(!Array.isArray(pairs)||!pairs.length||typeof missingOnly!=='boolean')throw invalid('未选择有效的组合。')
-    config() // 缺少令牌时不创建付费任务，补填 .env 后可直接重试。
+    config() // 配置可用后才允许创建付费任务。
     transaction(()=>{for(const pair of pairs){
       const {roleId,actionId}=pair??{}
       if(typeof roleId!=='string'||typeof actionId!=='string')throw invalid('组合无效。')

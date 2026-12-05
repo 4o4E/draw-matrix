@@ -4,7 +4,7 @@
 
 - 首次配置：从 `.env.example` 复制为 `.env`（已有文件直接补充配置）。为 `LOGIN_TOKEN` 填写至少 32 个随机字符，另填 `NEWAPI_API_KEY`。登录后本设备可使用 7 天；退出或服务重启会使会话失效。更换登录 Token 后重启服务。不要把 Token 放进访问链接。
 - Windows：从 [GitHub Release](https://github.com/4o4E/draw-matrix/releases/latest) 下载 `draw-matrix-v版本号.zip`（不是 Source code），解压、配置 `.env`，安装 Node.js 22.20+ 后双击 `启动.cmd`。发行包内已经有网页和服务端依赖，不需要 npm 安装或编译。也可运行 `node --use-system-ca source/server/start.mjs`。浏览器打开 `http://127.0.0.1:4198/`。
-- 在 `.env` 中设置 `NEWAPI_RESPONSES_URL` 为网关完整的 HTTPS Responses 接口地址（含 `/v1/responses`）。可按渠道权限修改 `NEWAPI_IMAGE_MODEL`（默认 `gpt-5.6-sol`），图片工具模型默认 `gpt-image-2`。每次提交重新读取生图参数。
+- 将 `NEWAPI_RESPONSES_URL` 设为网关完整的 HTTPS Responses 接口地址（含 `/v1/responses`）。可按渠道权限修改 `NEWAPI_IMAGE_MODEL`（默认 `gpt-5.6-sol`），图片工具模型默认 `gpt-image-2`。非容器启动时，每次提交重新读取 `.env` 中的生图参数。
 - 角色横排在顶部，每个角色一列，从右侧添加；动作纵排在左侧，每个动作一行，从底部添加。表头、左侧动作栏和两个新增入口固定。选择或拖入图片时只导入图片，不取文件名。角色和动作名称均可留空，表格按「角色 1」「动作 1」显示；点击表头可随时改名，不会触发生成。
 - 新建角色或动作时，可把多张图片拖到浏览器页面任意位置，包括弹窗外的遮罩；也可直接粘贴截图或复制的图片。参考图区获得焦点时会高亮并显示粘贴快捷键；名称和提示词仍可正常粘贴文字。图片先加入表单，保存前不会入库。
 - 表格横纵滚动条和弹窗滚动条随明暗外观、窗口宽度适配。滑到最右侧或最底部时，末格图片和按钮不会被轨道盖住。
@@ -17,9 +17,10 @@
 
 ## Docker 与手机访问
 
-1. 准备 `.env` 和可写的 `data/` 目录（Linux：`mkdir -p data`）。容器默认以 UID/GID `1000:1000` 运行；如果目录归属不同，在 `.env` 设置 `DRAW_UID`、`DRAW_GID` 为目录所有者的 `id -u`、`id -g`，并确保该身份可读 `.env`。不要让两个实例同时打开同一个图库。
-2. 使用仓库或 Release 内的 `compose.yaml`，执行 `docker compose pull`、`docker compose up -d`。默认使用 `ghcr.io/4o4e/draw-matrix:latest`；需要固定版本时，将 `latest` 替换为对应 Git tag。`.env` 只读挂载，图库保存在 `./data`。
-3. 让宿主机的 HTTPS 反向代理转发到 `http://127.0.0.1:4198`，保留浏览器的原始 `Host`（含非默认端口）。如果代理限制请求体大小，请允许 64 MiB。默认不向局域网发布明文端口。手机打开代理的 HTTPS 地址，以 `LOGIN_TOKEN` 登录；剪贴板需要浏览器授权。
+1. 在宿主机 Shell 或 Compose 同目录的 `.env` 中设置登录与生图参数。Compose 只把列出的变量传入容器，不挂载配置文件。修改变量后重新执行 `docker compose up -d` 以重建容器，单纯重启不会更新环境变量。
+2. 准备 `./data`，确保镜像默认用户 `node`（UID/GID `1000:1000`）可读写目录和已有图库。Linux 首次创建时可用 `sudo install -d -o 1000 -g 1000 -m 0750 ./data`。这是唯一挂载的目录，不要让两个实例同时打开同一个图库。
+3. 使用仓库或 Release 内的 `compose.yaml`，执行 `docker compose pull`、`docker compose up -d`。默认使用 `ghcr.io/4o4e/draw-matrix:latest`；固定版本时使用与镜像同一 Release 的 Compose 文件。
+4. 让宿主机的 HTTPS 反向代理转发到 `http://127.0.0.1:4198`，保留浏览器的原始 `Host`（含非默认端口）。如果代理限制请求体大小，请允许 64 MiB。默认不向局域网发布明文端口。手机打开代理的 HTTPS 地址，以 `LOGIN_TOKEN` 登录；剪贴板需要浏览器授权。
 
 ## 发布
 

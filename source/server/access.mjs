@@ -7,7 +7,7 @@ const name='__Host-draw_session', options={path:'/',httpOnly:true,sameSite:'stri
 const digest=text=>createHash('sha256').update(text).digest()
 
 export function protect(app,token) {
-  if(typeof token!=='string' || token.trim().length<32)throw Error('请在 .env 设置至少 32 个字符的独立 LOGIN_TOKEN。')
+  if(typeof token!=='string' || token.trim().length<32)throw Error('请设置至少 32 个字符的独立 LOGIN_TOKEN。')
   const expected=digest(token),sessions=new Map()
   app.register(cookie,{hook:false})
   // 除登录页面、前端资源和健康检查以外，默认需要会话，包括所有原图和下载。

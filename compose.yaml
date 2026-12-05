@@ -3,21 +3,17 @@ services:
     image: ghcr.io/4o4e/draw-matrix:latest
     restart: unless-stopped
     init: true
-    user: "${DRAW_UID:-1000}:${DRAW_GID:-1000}"
+    environment:
+      - LOGIN_TOKEN
+      - NEWAPI_RESPONSES_URL
+      - NEWAPI_API_KEY
+      - NEWAPI_IMAGE_MODEL
+      - NEWAPI_IMAGE_TOOL_MODEL
+      - NEWAPI_MAX_CONCURRENCY
     ports:
       - "127.0.0.1:4198:4198"
     volumes:
-      - type: bind
-        source: ./.env
-        target: /app/.env
-        read_only: true
-        bind:
-          create_host_path: false
-      - type: bind
-        source: ./data
-        target: /app/data
-        bind:
-          create_host_path: false
+      - ./data:/app/data
     stop_grace_period: 11m
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4198/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]

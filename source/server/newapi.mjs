@@ -1,24 +1,21 @@
-import { readFileSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
-import { parseEnv } from 'node:util'
 import { basename, join } from 'node:path'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
 
 export const defaultPrompt='用角色图的角色重绘参考图表情，需要保持参考图的画风和笔触，只使用角色图的外形特征'
 export const defaultConcurrency=4
-export function readConcurrency(file) {
-  const raw=parseEnv(readFileSync(file,'utf8')).NEWAPI_MAX_CONCURRENCY
+export function readConcurrency(values) {
+  const raw=values.NEWAPI_MAX_CONCURRENCY
   if(raw===undefined)return defaultConcurrency
   const value=Number(raw)
   if(!/^\d+$/.test(raw) || !Number.isSafeInteger(value) || value<1)throw new Error('NEWAPI_MAX_CONCURRENCY 必须是正整数。')
   return value
 }
-export function readConfig(file) {
-  const values = parseEnv(readFileSync(file, 'utf8'))
+export function readConfig(values) {
   const key = values.NEWAPI_API_KEY?.trim()
-  if (!key) throw Object.assign(new Error('请在工作区 .env 填写 NEWAPI_API_KEY，再点击生成。'), {statusCode:503})
+  if (!key) throw Object.assign(new Error('请配置 NEWAPI_API_KEY，再点击生成。'), {statusCode:503})
   const endpoint=values.NEWAPI_RESPONSES_URL?.trim()
-  if(!endpoint || !URL.canParse(endpoint) || new URL(endpoint).protocol!=='https:')throw Object.assign(new Error('请在 .env 配置完整的 HTTPS NEWAPI_RESPONSES_URL。'),{statusCode:503})
+  if(!endpoint || !URL.canParse(endpoint) || new URL(endpoint).protocol!=='https:')throw Object.assign(new Error('请配置完整的 HTTPS NEWAPI_RESPONSES_URL。'),{statusCode:503})
   return {endpoint,key, model:values.NEWAPI_IMAGE_MODEL || 'gpt-5.6-sol', toolModel:values.NEWAPI_IMAGE_TOOL_MODEL || 'gpt-image-2'}
 }
 export function imageFormat(bytes) {
