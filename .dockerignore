@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!source/server/*.mjs
+source/server/*.test.mjs
+!source/server/package*.json
+!source/server/node_modules/**
+!source/web/dist/index.html
+!source/web/dist/assets/**

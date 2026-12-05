@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+/data/
+node_modules/
+dist/
+/.workspace/
+/WORKLOG.md
+/instances.md
+/ref/
+/tmp/
+/source/web/public/samples/
+/draw-matrix-*.zip

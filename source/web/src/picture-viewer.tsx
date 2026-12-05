@@ -1,0 +1,78 @@
+import { useEffect, useMemo, useRef, useState } from 'react'
+import Lightbox, { useController, useLightboxState } from 'yet-another-react-lightbox'
+import 'yet-another-react-lightbox/styles.css'
+import { ChevronLeft, ChevronRight, Trash2, X } from 'lucide-react'
+import { Button } from '@/components/ui/button'
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { ResultCopy } from './result-copy'
+import { ResultDownload } from './result-download'
+import type { Picture } from './matrix'
+
+type Actions = { pictures: Picture[]; cell: string; requestDelete: (index: number) => void }
+
+function ViewerActions({ pictures, cell, requestDelete }: Actions) {
+  const { currentIndex } = useLightboxState()
+  const {prev,next,close,subscribeSensors}=useController()
+  useEffect(()=>{
+    if(pictures.length<2)return
+    let last=0,direction=0
+    return subscribeSensors('onWheel',event=>{
+      if(event.ctrlKey || Math.abs(event.deltaY)<=Math.abs(event.deltaX))return
+      const sign=Math.sign(event.deltaY),time=event.timeStamp
+      // 限制连续滚动的翻页速度；反向滚动立即响应。
+      if(direction===sign && time-last<160)return
+      last=time;direction=sign
+      if(sign<0)prev();else next()
+    })
+  },[pictures.length,prev,next,subscribeSensors])
+  const picture = pictures[currentIndex]
+  const label = `${cell} · 图 ${currentIndex+1}`
+  return <div className="viewer-actions" role="group" aria-label="图片操作">
+    {pictures.length>1 && <Button size="icon-sm" variant="ghost" title="上一张" aria-label="上一张" onClick={()=>prev()}><ChevronLeft/></Button>}
+    <span className="viewer-count" aria-live="polite">{currentIndex+1} / {pictures.length}</span>
+    {pictures.length>1 && <Button size="icon-sm" variant="ghost" title="下一张" aria-label="下一张" onClick={()=>next()}><ChevronRight/></Button>}
+    <ResultCopy key={picture.id} src={picture.src} label={label}/>
+    <ResultDownload src={picture.src} label={label}/>
+    <Button size="icon-sm" variant="ghost" title="删除图片" aria-label={`删除：${label}`} onClick={()=>requestDelete(currentIndex)}><Trash2/></Button>
+    <Button size="icon-sm" variant="ghost" title="关闭预览" aria-label="关闭预览" onClick={close}><X/></Button>
+  </div>
+}
+
+type Props = { pictures: Picture[]; cell: string; deleteOnly: boolean; remove: (id:string) => Promise<void>; close: () => void }
+
+export function PictureViewer({ pictures:initial, cell, deleteOnly, remove, close }: Props) {
+  const tap=useRef<{x:number;y:number}|null>(null)
+  const [pictures,setPictures]=useState(initial),[deleting,setDeleting]=useState(false),[error,setError]=useState('')
+  // 结果按生成先后追加。刚打开看最新；从删除确认返回时看原图或邻图。
+  const [index, setIndex] = useState(pictures.length - 1)
+  const [confirming, setConfirming] = useState(deleteOnly)
+  const slides = useMemo(()=>pictures.map(({src}, i)=>({src, alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
+  if (!confirming) return <Lightbox open className="picture-viewer" close={close} index={index} slides={slides}
+    controller={{ aria:true, preventDefaultWheelY:true }}
+    carousel={{imageProps:{
+      onPointerDown:e=>{tap.current=e.isPrimary && e.button===0?{x:e.clientX,y:e.clientY}:null},
+      onPointerMove:e=>{const p=tap.current;if(p && Math.hypot(e.clientX-p.x,e.clientY-p.y)>6)tap.current=null},
+      onPointerCancel:()=>{tap.current=null}
+    }}}
+    on={{click:()=>{if(tap.current){tap.current=null;close()}}}}
+    labels={{ Previous:'上一张', Next:'下一张', Close:'关闭预览' }}
+    render={{ buttonPrev:()=>null, buttonNext:()=>null }}
+    toolbar={{buttons:[<ViewerActions key="actions" pictures={pictures} cell={cell} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>]}}/>
+
+  const picture = pictures[index]
+  const cancel = () => {if(!deleting){setError('');if(deleteOnly)close();else setConfirming(false)}}
+  async function confirm() {
+    setDeleting(true);setError('')
+    try {
+      await remove(picture.id)
+      if (deleteOnly || pictures.length === 1) { close(); return }
+      setPictures(pictures.filter(p=>p.id!==picture.id)); setIndex(Math.min(index, pictures.length-2));setConfirming(false)
+    } catch(e){setError(e instanceof Error?e.message:'删除失败')}
+    finally{setDeleting(false)}
+  }
+  return <Dialog open onOpenChange={open=>{if(!open)cancel()}}><DialogContent>
+    <DialogHeader><DialogTitle>删除这张图片？</DialogTitle><DialogDescription>{cell} · 图 {index+1}。其他图片会保留。</DialogDescription></DialogHeader>
+    <img className="delete-preview" src={picture.src} alt={`${cell} · 图 ${index+1}`}/>
+    {error && <p className="job-error" role="alert">{error}</p>}<DialogFooter><Button variant="outline" disabled={deleting} onClick={cancel}>取消</Button><Button variant="destructive" disabled={deleting} onClick={confirm}>确认删除</Button></DialogFooter>
+  </DialogContent></Dialog>
+}
