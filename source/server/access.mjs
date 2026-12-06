@@ -26,6 +26,13 @@ export function protect(app,token) {
     if(read && path==='/')return reply.redirect('/login')
     return reply.code(401).send({error:'请先登录。'})
   })
+  app.addHook('onSend',(req,reply,payload,done)=>{
+    // 每张图有独立且不变的地址；图库增删由实时接口决定，缓存按登录 Cookie 隔离。
+    if(req.routeOptions.url==='/media/*' && [200,206,304].includes(reply.statusCode)){
+      reply.header('Cache-Control',`private, max-age=${week}, immutable`).header('Vary','Cookie')
+    }
+    done(null,payload)
+  })
   app.register(async routes=>{
     await routes.register(rateLimit,{global:false})
     routes.post('/api/login',{bodyLimit:4096,config:{rateLimit:{max:10,timeWindow:'1 minute'}}},async(req,reply)=>{
@@ -39,7 +46,7 @@ export function protect(app,token) {
   })
   app.post('/api/logout',async(req,reply)=>{
     sessions.delete(app.parseCookie(req.headers.cookie??'')[name])
-    return reply.clearCookie(name,options).code(204).send()
+    return reply.clearCookie(name,options).header('Clear-Site-Data','"cache"').code(204).send()
   })
   app.get('/login',async(_req,reply)=>reply.sendFile('index.html'))
 }

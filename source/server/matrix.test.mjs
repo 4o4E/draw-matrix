@@ -47,9 +47,18 @@ test('共享登录覆盖首页、接口和原图；反向代理同源登录，�
   const signed=await f.call('POST','/api/login',{token:loginToken},visitor),set=signed.headers['set-cookie']
   assert.equal(signed.statusCode,204);for(const attr of ['HttpOnly','Secure','SameSite=Strict'])assert.ok(set.includes(attr))
   assert.ok(!set.includes(loginToken));const user={...visitor,cookie:set.split(';')[0]}
-  const photo=await f.call('GET',role.refs[0],undefined,user);assert.deepEqual(photo.rawPayload,Buffer.from(png,'base64'));assert.match(photo.headers['cache-control'],/no-store/)
-  assert.equal((await f.call('POST','/api/logout',undefined,user)).statusCode,204)
-  assert.equal((await f.call('GET',role.refs[0],undefined,user)).statusCode,401)
+  const photo=await f.call('GET',role.refs[0],undefined,user)
+  assert.deepEqual(photo.rawPayload,Buffer.from(png,'base64'))
+  assert.equal(photo.headers['cache-control'],'private, max-age=604800, immutable')
+  assert.equal(photo.headers.vary,'Cookie')
+  const conditional={...user,'if-none-match':photo.headers.etag}
+  const unchanged=await f.call('GET',role.refs[0],undefined,conditional)
+  assert.equal(unchanged.statusCode,304);assert.equal(unchanged.headers['cache-control'],photo.headers['cache-control']);assert.equal(unchanged.headers.vary,'Cookie')
+  assert.match((await f.call('GET','/api/state',undefined,user)).headers['cache-control'],/no-store/)
+  const logout=await f.call('POST','/api/logout',undefined,user)
+  assert.equal(logout.statusCode,204);assert.equal(logout.headers['clear-site-data'],'"cache"')
+  const denied=await f.call('GET',role.refs[0],undefined,conditional)
+  assert.equal(denied.statusCode,401);assert.match(denied.headers['cache-control'],/no-store/)
 })
 
 test('素材只入库；缺密钥、越源请求、无效批次不触发生成',async t=>{
@@ -77,8 +86,11 @@ test('手动批次以点击时素材为准；去重、补缺、追加、删除�
   await f.post([p,v],true);state=await f.idle();assert.equal(state.pictures.length,3);assert.equal(f.calls.length,3)
   await f.post([p]);state=await f.idle();const versions=state.pictures.filter(x=>x.roleId===r&&x.actionId===a);assert.equal(versions.length,2)
   await f.restart();state=await f.get();assert.equal(state.roles.length,2);assert.equal(state.actions[1].prompt,'跳起');assert.deepEqual(state.pictures.filter(x=>x.roleId===r&&x.actionId===a),versions)
-  assert.deepEqual((await f.call('GET',versions[1].src)).rawPayload,Buffer.from(png,'base64'))
-  const del=await f.call('DELETE',`/api/pictures/${versions[0].id}`);assert.equal(del.statusCode,200);assert.equal(existsSync(join(f.directory,'media',basename(versions[0].src))),false);assert.ok(del.json().pictures.some(x=>x.id===versions[1].id));assert.equal((await f.call('GET',versions[0].src)).statusCode,404)
+  const image=await f.call('GET',versions[0].src)
+  assert.deepEqual(image.rawPayload,Buffer.from(png,'base64'));assert.match(image.headers['cache-control'],/immutable/)
+  const del=await f.call('DELETE',`/api/pictures/${versions[0].id}`);assert.equal(del.statusCode,200);assert.equal(existsSync(join(f.directory,'media',basename(versions[0].src))),false);assert.ok(del.json().pictures.some(x=>x.id===versions[1].id));assert.ok(!(await f.get()).pictures.some(x=>x.id===versions[0].id))
+  const missing=await f.call('GET',versions[0].src,undefined,{'if-none-match':image.headers.etag})
+  assert.equal(missing.statusCode,404);assert.match(missing.headers['cache-control'],/no-store/)
   assert.equal(JSON.stringify(await f.get()).includes('unit-test-only'),false)
 })
 
