@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useState } from 'react'
-import { Grid2X2, ListOrdered, LogOut, Monitor, Moon, SlidersHorizontal, Sun } from 'lucide-react'
+import { Grid2X2, ListOrdered, LogOut, Menu, Monitor, Moon, SlidersHorizontal, Sun } from 'lucide-react'
+import { Popover } from 'radix-ui'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Field, FieldLabel } from '@/components/ui/field'
@@ -8,7 +9,7 @@ import type { Job, Matrix } from './use-matrix'
 
 type Theme='system'|'light'|'dark'
 const themeNames={system:'跟随系统',light:'浅色',dark:'深色'}
-export function Navigation({queue,active,onTable,onQueue,onPrompt}:{queue:boolean;active:number;onTable:()=>void;onQueue:()=>void;onPrompt:()=>void}) {
+export function Navigation({mobile,queue,active,onTable,onQueue,onPrompt}:{mobile:boolean;queue:boolean;active:number;onTable:()=>void;onQueue:()=>void;onPrompt:()=>void}) {
   const [theme,setTheme]=useState<Theme>(()=>{const value=localStorage.getItem('draw.theme');return value==='light'||value==='dark'?value:'system'})
   const [logoutError,setLogoutError]=useState('')
   async function logout(){
@@ -24,13 +25,19 @@ export function Navigation({queue,active,onTable,onQueue,onPrompt}:{queue:boolea
     apply(); media.addEventListener('change',apply);return()=>media.removeEventListener('change',apply)
   },[theme])
   const Icon=theme==='system'?Monitor:theme==='dark'?Moon:Sun
-  return <nav className="sidebar" aria-label="工作台导航">
-    <button type="button" aria-current={!queue?'page':undefined} onClick={onTable}><Grid2X2/><span>表格</span></button>
-    <button type="button" onClick={onPrompt}><SlidersHorizontal/><span>提示词</span></button>
-    <div className="nav-bottom"><button type="button" aria-current={queue?'page':undefined} onClick={onQueue}><ListOrdered/>{active>0 && <b className="queue-count">{active}</b>}<span>生成队列</span></button>
+  const NavButton=mobile ? Popover.Close : 'button'
+  const links=<nav className="sidebar" aria-label="工作台导航">
+    <NavButton type="button" aria-current={!queue?'page':undefined} onClick={onTable}><Grid2X2/><span>表格</span></NavButton>
+    <NavButton type="button" onClick={onPrompt}><SlidersHorizontal/><span>提示词</span></NavButton>
+    <div className="nav-bottom"><NavButton type="button" aria-current={queue?'page':undefined} onClick={onQueue}><ListOrdered/>{active>0 && <b className="queue-count">{active}</b>}<span>生成队列</span></NavButton>
     <label className="theme-choice" title={'外观：'+themeNames[theme]}><Icon/><span>{themeNames[theme]}</span><select aria-label="深色模式" value={theme} onChange={e=>{const v=e.target.value as Theme;localStorage.setItem('draw.theme',v);setTheme(v)}}><option value="system">跟随系统</option><option value="light">浅色</option><option value="dark">深色</option></select></label>
     <button type="button" onClick={logout}><LogOut/><span>退出</span></button></div>{logoutError && <p role="alert" className="job-error">{logoutError}</p>}
   </nav>
+  if(!mobile)return links
+  return <Popover.Root>
+    <Popover.Trigger asChild><Button className="nav-toggle" size="icon" variant="ghost" aria-label="导航菜单"><Menu/></Button></Popover.Trigger>
+    <Popover.Portal><Popover.Content className="nav-popover" aria-label="导航菜单" side="bottom" align="start" sideOffset={4} collisionPadding={6}>{links}</Popover.Content></Popover.Portal>
+  </Popover.Root>
 }
 
 export function PromptEditor({value,preset,save,close}:{value:string;preset:string;save:(s:string)=>Promise<void>;close:()=>void}) {
@@ -44,7 +51,7 @@ export function PromptEditor({value,preset,save,close}:{value:string;preset:stri
 
 const statuses={running:'生成中',queued:'等待中',done:'已完成',failed:'失败'}
 type Context = { exact:boolean; model?:string; toolModel?:string; content:({type:'input_text';text:string}|{type:'input_image';image_url:string})[] }
-function JobContext({job,close}:{job:Job;close:()=>void}) {
+function JobContext({job,pair,close}:{job:Job;pair:string;close:()=>void}) {
   const [context,setContext]=useState<Context|null>(null),[error,setError]=useState('')
   useEffect(()=>{
     const controller=new AbortController()
@@ -59,7 +66,8 @@ function JobContext({job,close}:{job:Job;close:()=>void}) {
     void load();return()=>controller.abort()
   },[job.id,job.status])
   return <Dialog open onOpenChange={open=>{if(!open)close()}}><DialogContent className="job-context">
-    <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{statuses[job.status]}{context && (context.exact ? ' · 按请求顺序显示文字和图片' : ' · 旧任务仅保存了部分输入，无法还原完整请求和模型。')}</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{pair} · {statuses[job.status]}{context && (context.exact ? ' · 按请求顺序显示文字和图片' : ' · 旧任务仅保存了部分输入，无法还原完整请求和模型。')}</DialogDescription></DialogHeader>
+    {job.error && <p className="job-error">{job.error}</p>}
     {error ? <p role="alert" className="job-error">{error}</p> : !context ? <p role="status">正在读取…</p> : <>
       {context.model && <p className="queue-summary">请求模型：{context.model}<br/>生图模型：{context.toolModel}</p>}
       <div className="context-input">{context.content.map((part,i)=>part.type==='input_text'?<p key={i}>{part.text}</p>:<a key={i} href={part.image_url} target="_blank" rel="noreferrer"><img src={part.image_url} alt={`请求输入 ${i+1}：参考原图`}/></a>)}</div>
@@ -70,10 +78,13 @@ export function QueuePage({state,labels}:{state:Matrix;labels:ReadonlyMap<string
   const [selected,setSelected]=useState<Job|null>(null)
   const selectedJob=selected && (state.jobs.find(j=>j.id===selected.id) ?? state.recent.find(j=>j.id===selected.id) ?? selected)
   const running=state.jobs.filter(j=>j.status==='running'),waiting=state.jobs.filter(j=>j.status==='queued')
-  const entries=(jobs:Job[])=>jobs.map(j=><li key={j.id}><small>#{j.id}</small><div><strong>{labels.get(j.roleId)}</strong><span> / {labels.get(j.actionId)}</span>{j.error && <p className="job-error">{j.error}</p>}</div><div className="job-entry"><span className="job-tag" data-status={j.status}>{statuses[j.status]}</span><Button variant="outline" size="sm" aria-label={`查看任务 #${j.id} 的上下文`} onClick={()=>setSelected(j)}>上下文</Button></div></li>)
+  const entries=(jobs:Job[])=>jobs.map(j=><li key={j.id}><small>#{j.id}</small>
+    <div><div className="job-pair"><strong>{labels.get(j.roleId)}</strong> / <span>{labels.get(j.actionId)}</span></div>{j.error && <p className="job-error">{j.error}</p>}</div>
+    <div className="job-entry"><span className="job-tag" data-status={j.status}>{statuses[j.status]}</span><Button variant="outline" size="sm" aria-label={`查看任务 #${j.id} 的上下文`} onClick={()=>setSelected(j)}>上下文</Button></div>
+  </li>)
   return <main className="queue-page"><h1>生成队列</h1><p className="queue-summary">生成中 {running.length} / {state.concurrency}　·　等待 {waiting.length}</p>
     <h2>当前任务</h2>{running.length+waiting.length ? <ol>{entries(running)}{entries(waiting)}</ol> : <p className="queue-empty">暂无排队或生成中的任务</p>}
     <h2>最近结束</h2>{state.recent.length ? <ol>{entries(state.recent)}</ol> : <p className="queue-empty">暂无记录</p>}
-    {selectedJob && <JobContext key={selectedJob.id} job={selectedJob} close={()=>setSelected(null)}/>}
+    {selectedJob && <JobContext key={selectedJob.id} job={selectedJob} pair={`${labels.get(selectedJob.roleId)} / ${labels.get(selectedJob.actionId)}`} close={()=>setSelected(null)}/>}
   </main>
 }
