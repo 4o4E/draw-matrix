@@ -23,10 +23,10 @@ async function fixture(t,{videoEnv={},videoRequest}={}) {
   const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web')
   mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
   const calls=[];let env={},dispatch=success,instance,session
-  const start=async()=>{instance=createApp({directory,dist,loginToken,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
+  const start=async(token=loginToken)=>{instance=createApp({directory,dist,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
     assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch()
   })});instance.resume()
-    const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token:loginToken}})
+    const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token}})
     assert.equal(login.statusCode,204,login.body);session=login.headers['set-cookie'].split(';')[0]
   };await start()
   t.after(async()=>{await instance.app.close();rmSync(directory,{recursive:true,force:true})})
@@ -34,10 +34,10 @@ async function fixture(t,{videoEnv={},videoRequest}={}) {
   const get=async()=>(await call('GET','/api/state')).json()
   const idle=async()=>{const until=Date.now()+3000;do{const s=await get();if(!s.jobs.some(j=>j.status!=='failed'))return s;await new Promise(r=>setTimeout(r,5))}while(Date.now()<until);throw Error('queue did not settle')}
   const put=async(axis,id,data)=>{const r=await call('PUT',`/api/assets/${axis}/${id}`,data);assert.equal(r.statusCode,200,r.body);return r.json()}
-  return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},bounds:(width,height)=>Object.assign(env,{NEWAPI_INPUT_MAX_WIDTH:width,NEWAPI_INPUT_MAX_HEIGHT:height}),respond:fn=>{dispatch=fn},restart:async(prep)=>{await instance.app.close();prep?.();await start()},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
+  return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},bounds:(width,height)=>Object.assign(env,{NEWAPI_INPUT_MAX_WIDTH:width,NEWAPI_INPUT_MAX_HEIGHT:height}),respond:fn=>{dispatch=fn},restart:async(prep,token)=>{await instance.app.close();prep?.();await start(token)},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
 }
 
-test('共享登录覆盖首页、接口和原图；反向代理同源登录，退出立即撤销会话',async t=>{
+test('共享 Token 保护首页、接口和原图；重启复用缓存，退出仅清除本机，更换 Token 拒绝旧凭据',async t=>{
   const f=await fixture(t),visitor={cookie:'',host:'draw.example.test',origin:'https://draw.example.test'}
   const role=(await f.put('role',randomUUID(),{refs:[ref]})).roles[0]
   for(const [method,url] of [['GET','/api/state'],['POST','/api/jobs'],['GET',role.refs[0]],['HEAD',role.refs[0]],['GET','/api/jobs/1/context']]){
@@ -57,11 +57,22 @@ test('共享登录覆盖首页、接口和原图；反向代理同源登录，�
   const conditional={...user,'if-none-match':photo.headers.etag}
   const unchanged=await f.call('GET',role.refs[0],undefined,conditional)
   assert.equal(unchanged.statusCode,304);assert.equal(unchanged.headers['cache-control'],photo.headers['cache-control']);assert.equal(unchanged.headers.vary,'Cookie')
+  await f.restart()
+  const home=await f.call('GET','/',undefined,user);assert.equal(home.statusCode,200)
+  assert.equal(home.headers['set-cookie'].split(';')[0],user.cookie)
+  assert.equal((await f.call('GET',role.refs[0],undefined,conditional)).statusCode,304)
+  const again=await f.call('POST','/api/login',{token:loginToken},visitor)
+  assert.equal(again.headers['set-cookie'].split(';')[0],user.cookie)
   assert.match((await f.call('GET','/api/state',undefined,user)).headers['cache-control'],/no-store/)
   const logout=await f.call('POST','/api/logout',undefined,user)
   assert.equal(logout.statusCode,204);assert.equal(logout.headers['clear-site-data'],'"cache"')
+  assert.match(logout.headers['set-cookie'],/Max-Age=0/);assert.equal((await f.call('GET',role.refs[0],undefined,{...conditional,cookie:logout.headers['set-cookie'].split(';')[0]})).statusCode,401)
+  assert.equal((await f.call('GET','/api/state',undefined,user)).statusCode,200)
+  await f.restart(undefined,'rotated-token-for-offline-tests-only')
+  assert.equal((await f.call('POST','/api/login',{token:loginToken},visitor)).statusCode,401)
   const denied=await f.call('GET',role.refs[0],undefined,conditional)
   assert.equal(denied.statusCode,401);assert.match(denied.headers['cache-control'],/no-store/)
+  assert.equal((await f.call('GET',role.refs[0])).statusCode,200)
 })
 
 test('素材只入库；缺密钥、越源请求、无效批次不触发生成',async t=>{
@@ -205,7 +216,7 @@ test('批量导入独立动作，标签去重、持久化；损坏的 GIF、APNG
   assert.deepEqual((await f.put('action',a,{...update,tags:[]})).actions[0].tags,[])
 })
 
-test('角色 ZIP 受会话与分组约束，导出无成图的角色不创建任务',async t=>{
+test('角色 ZIP 受登录鉴权与分组约束，导出无成图的角色不创建任务',async t=>{
   const f=await fixture(t);f.token()
   const r=randomUUID(),a=randomUUID(),empty=randomUUID()
   for(const id of [r,empty])await f.put('role',id,{refs:[ref]})
