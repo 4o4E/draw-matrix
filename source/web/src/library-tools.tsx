@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import type { Asset, Picture } from './matrix'
 
 export const imageTypes='image/png,image/jpeg,image/webp'
+export const actionTypes=imageTypes+',image/gif'
 export const parseTags=(value:string)=>[...new Set(value.split(/[,，]/).map(s=>s.trim()).filter(Boolean))]
 
 export function TagField({value,change,known}:{value:string;change:(v:string)=>void;known:string[]}) {
@@ -39,8 +40,8 @@ export function ImportActions({known,initialTag,reload,close}:{known:string[];in
     }finally{setBusy(false)}
   }
   return <Dialog open onOpenChange={open=>{if(!open)dismiss()}}><DialogContent showCloseButton={!busy}>
-    <DialogHeader><DialogTitle>批量导入参考图</DialogTitle><DialogDescription>一张图片新增一行动作，只接受静态 PNG、JPEG、WebP。</DialogDescription></DialogHeader>
-    <fieldset disabled={busy} className="grid min-w-0 gap-4"><Field><FieldLabel htmlFor="import-files">选择图片</FieldLabel><Input id="import-files" type="file" multiple accept={imageTypes} onChange={e=>{setFiles(Array.from(e.target.files??[]));setErrors([]);setSaved(0);e.target.value=''}}/></Field>
+    <DialogHeader><DialogTitle>批量导入参考图</DialogTitle><DialogDescription>每个文件新增一行动作，可选 PNG、JPEG、静态 WebP 或 GIF。</DialogDescription></DialogHeader>
+    <fieldset disabled={busy} className="grid min-w-0 gap-4"><Field><FieldLabel htmlFor="import-files">选择图片</FieldLabel><Input id="import-files" type="file" multiple accept={actionTypes} onChange={e=>{setFiles(Array.from(e.target.files??[]));setErrors([]);setSaved(0);e.target.value=''}}/></Field>
     <TagField value={tags} change={setTags} known={known}/></fieldset>
     {busy && <p role="status">已导入 {saved} / {files.length}</p>}
     {errors.length>0 && <div role="alert" className="import-errors"><p>已导入 {saved} 张，{errors.length} 张失败</p><ul>{errors.map((message,i)=><li key={i}>{message}</li>)}</ul></div>}

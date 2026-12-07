@@ -1,4 +1,11 @@
 // 浏览器预览和服务端提交共用：只有编号图片是占位符，其他提示词始终是可编辑的文字。
+export const videoModes={edit:'编辑原视频',reference:'参考生成',extend:'延长视频',auto:'自动判断'}
+export const usesVideo=parts=>parts.some(p=>p.type==='input_image'&&p.image_url.endsWith('.gif'))
+// 同一份参数用于生成预览、任务快照及方舟请求。未指定的字段交给模型，不把默认值伪装成已发送值。
+export function videoParameters(mode){
+  return {generate_audio:false,...(mode&&{omni_reference_task_type:mode}),
+    ...(mode==='edit'||mode==='auto'?{ratio:'adaptive',duration:-1}:mode==='extend'?{ratio:'adaptive'}:{})}
+}
 const keys=['角色图','动作图','画风图']
 const token=(group,i)=>`{{${group}${i+1}}}`
 const tags=(asset,group)=>asset.refs.map((_,i)=>token(group,i)).join('')

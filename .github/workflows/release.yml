@@ -25,6 +25,7 @@ jobs:
           cache-dependency-path: 'source/*/package-lock.json'
       - name: Test backend and build frontend
         run: |
+          command -v ffmpeg >/dev/null || { sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg; }
           npm ci --prefix source/server --omit=dev --omit=optional
           npm --prefix source/server test
           npm ci --prefix source/web
@@ -34,7 +35,7 @@ jobs:
         run: |
           archive="draw-matrix-${GITHUB_REF_NAME}.zip"
           zip -qr "$archive" .env.example compose.yaml README.md Dockerfile .dockerignore 启动.cmd \
-            source/server/{access,app,composition,input-images,library,newapi,start}.mjs source/server/package*.json source/server/node_modules \
+            source/server/{access,app,composition,input-images,library,newapi,seedance,start,video-media}.mjs source/server/package*.json source/server/node_modules \
             source/web/dist/index.html source/web/dist/assets
           unzip -tq "$archive"
           echo "sha256=$(sha256sum "$archive" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"

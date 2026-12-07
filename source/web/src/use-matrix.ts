@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { Asset, Picture } from './matrix'
 
 export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'failed'|'done'; error:string|null }
-export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; styles:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string }
+export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; styles:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string; videoModesEnabled:boolean }
 
 export function useMatrix() {
   const [state,setState]=useState<Matrix|null>(null), [error,setError]=useState('')
@@ -11,7 +11,7 @@ export function useMatrix() {
     if(res.status===401){location.replace('/login');throw Error('请重新登录。')}
     if(!res.ok){const data=await res.json();throw new Error(data.error || `HTTP ${res.status}`)}
     const next:Matrix=await res.json()
-    setState(current=>!current || next.revision>current.revision ? next : current)
+    setState(current=>!current || next.revision>current.revision || (next.revision===current.revision && next.videoModesEnabled!==current.videoModesEnabled) ? next : current)
   },[])
   const reload=useCallback(()=>request().then(()=>setError(''),(e:Error)=>setError(e.message)),[request])
   useEffect(()=>{void reload();window.addEventListener('focus',reload);return()=>window.removeEventListener('focus',reload)},[reload])

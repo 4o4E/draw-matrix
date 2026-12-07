@@ -5,8 +5,11 @@ import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
+import { execFileSync } from 'node:child_process'
 import { createApp } from './app.mjs'
 import { defaultPrompt,generateImage,readConcurrency,readConfig } from './newapi.mjs'
+import {readVideoConfig,videoProfile} from './seedance.mjs'
+import {probe,mp4Of,previewGif} from './video-media.mjs'
 
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRuoAAAAASUVORK5CYII=',ref=`data:image/png;base64,${png}`
 const sse=(...events)=>new Response(events.map(e=>`data: ${JSON.stringify(e)}\r\n\r\n`).join('')+'data: [DONE]\r\n\r\n',{headers:{'Content-Type':'text/event-stream'}})
@@ -16,11 +19,11 @@ const waitForSlot=gate=>Promise.race([gate.promise,new Promise((_,reject)=>Abort
 
 const loginToken='offline-tests-only-not-a-deployment-token'
 const endpoint='https://gateway.example.test/v1/responses'
-async function fixture(t) {
+async function fixture(t,{videoEnv={},videoRequest}={}) {
   const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web')
   mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
   const calls=[];let env={},dispatch=success,instance,session
-  const start=async()=>{instance=createApp({directory,dist,loginToken,config:()=>readConfig(env),concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
+  const start=async()=>{instance=createApp({directory,dist,loginToken,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
     assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch()
   })});instance.resume()
     const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token:loginToken}})
@@ -181,7 +184,7 @@ test('角色与动作可不命名、改名和清空；清除动作覆盖后使�
   assert.equal((await f.call('PUT',`/api/assets/action/${a}`,{name:'只有名',prompt:'  ',refs:[]})).statusCode,400)
 })
 
-test('批量导入独立动作，标签去重、持久化、不触发生图；动图即使改名也不能入库',async t=>{
+test('批量导入独立动作，标签去重、持久化；损坏的 GIF、APNG 和动态 WebP 不入库',async t=>{
   const f=await fixture(t),upload=(id,bytes,query='')=>f.call('PUT',`/api/import/actions/${id}${query}`,bytes,{'content-type':'application/octet-stream'})
   const bytes=Buffer.from(png,'base64'),a=randomUUID(),b=randomUUID(),tags='?tag=one&tag=two&tag=one'
   assert.equal((await upload(a,bytes,tags)).statusCode,204)
@@ -377,4 +380,102 @@ test('宽高各自默认 1536；无效配置不入队，缩图失败不发送也
   assert.deepEqual((await f.get()).jobs,[])
   f.bounds('1','1');await f.post(p);const failed=(await f.idle()).jobs[0];assert.match(failed.error,/未发送到 New API/);assert.equal(f.calls.length,0)
   assert.deepEqual((await f.call('GET',role.refs[0])).rawPayload,Buffer.from([255,216,255,0]))
+})
+
+const motion=Buffer.from('R0lGODlhDAAMAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAFAAAACwAAAAADAAMAAAIFgABCBxIsKDBgwgTKlzIsKHDhxARBgQAIfkEAR4AAQAsAAAAAAwADACBAAD/AAAAAAAAAAAACBYAAQgcSLCgwYMIEypcyLChw4cQEQYEADs=','base64')
+const motionRef='data:image/gif;base64,'+motion.toString('base64')
+test('Seedance 按实际 GIF 引用选路：本地转码、托管 MP4、多模态模板、断线续查与双文件清理',async t=>{
+  const tasks='https://ark.test/api/v3/contents/generations/tasks',signed='https://files.test/temporary?signature=private',out='https://cdn.test/result.mp4'
+  const videoEnv={SEEDANCE_API_KEY:'video-test-key',SEEDANCE_MODEL:'ep-fixture',SEEDANCE_PROFILE:'2.5',SEEDANCE_BASE_URL:'https://ark.test/api/v3'}
+  let uploads=0,creates=0,phase='missing',mp4,body,polled=Promise.withResolvers()
+  const f=await fixture(t,{videoEnv,videoRequest:async(url,init)=>{
+    if(url===out){assert.equal(init.headers?.Authorization,undefined);return new Response(mp4)}
+    assert.equal(init.headers.Authorization,'Bearer video-test-key')
+    if(url.endsWith('/files')){
+      uploads++;assert.equal(init.body.get('purpose'),'agent');const blob=init.body.get('file');assert.equal(blob.type,'video/mp4')
+      mp4=Buffer.from(await blob.arrayBuffer());assert.equal(mp4.toString('ascii',4,8),'ftyp');return Response.json({id:'f0'})
+    }
+    if(url.endsWith('/files/f0'))return Response.json({status:'active',...(phase!=='missing'&&{download_url:signed})})
+    if(url===tasks){creates++;body=JSON.parse(init.body);return Response.json({id:'cgt-1'})}
+    assert.equal(url,tasks+'/cgt-1');polled.resolve()
+    if(phase==='pending')return Response.json({status:'running'})
+    if(phase==='fail-read')return Response.json({error:{message:'download unavailable'}},{status:503})
+    return Response.json({status:'succeeded',resolution:'720p',seed:0,content:{video_url:out}})
+  }})
+  const r=randomUUID(),a=randomUUID(),pair={roleId:r,actionId:a},role=(await f.put('role',r,{refs:[ref]})).roles[0]
+  const action=(await f.put('action',a,{refs:[motionRef]})).actions[0],src=action.refs[0],get=path=>f.call('GET',path),ctx=async id=>(await get(`/api/jobs/${id}/context`)).json()
+  assert.deepEqual((await get(src)).rawPayload,motion);assert.equal(uploads,0);assert.equal(creates,0)
+  const info=await probe(join(f.directory,'media',basename(mp4Of(src))),'mov');assert.equal(info.seconds,2);assert.ok(info.width*info.height>=407696)
+  const template='跟随{{动作图1}}的节奏，让{{角色图1}}重复{{动作图1}}',p={...pair,template,images:[src,role.refs[0],src]}
+  assert.equal((await f.post([p])).statusCode,202);const missing=(await f.idle()).jobs[0]
+  assert.match(missing.error,/下载 URL/);assert.equal(creates,0);assert.equal(uploads,1)
+  phase='pending';await f.call('POST',`/api/jobs/${missing.id}/retry`);await waitForSlot(polled)
+  assert.equal(creates,1);assert.equal(uploads,2);assert.equal(body.model,'ep-fixture');assert.equal(body.omni_reference_task_type,'edit');assert.equal(body.ratio,'adaptive');assert.equal(body.duration,-1)
+  assert.equal(body.generate_audio,false)
+  assert.deepEqual(body.content,[{type:'text',text:'跟随【视频1】的节奏，让【图片1】重复【视频2】'},{type:'video_url',role:'reference_video',video_url:{url:signed}},{type:'image_url',role:'reference_image',image_url:{url:ref}},{type:'video_url',role:'reference_video',video_url:{url:signed}}])
+  await f.restart(()=>{phase='fail-read'});const interrupted=(await f.idle()).jobs[0],saved=await ctx(interrupted.id)
+  assert.equal(saved.videoMode,'edit');const sent=saved.videoSources[src];assert.equal((await probe(join(f.directory,'media',basename(sent)),'mov')).seconds,4);assert.deepEqual((await get(sent)).rawPayload,mp4)
+  assert.deepEqual(saved.videoParams,{omni_reference_task_type:'edit',generate_audio:false,ratio:'adaptive',duration:-1});assert.equal(saved.videoOutput,undefined)
+  assert.equal(saved.remoteId,'cgt-1');assert.equal(saved.resumable,true);assert.doesNotMatch(JSON.stringify(saved),/signature=|video-test-key/);assert.equal(creates,1)
+  phase='success';await f.call('POST',`/api/jobs/${interrupted.id}/retry`);let state=await f.idle()
+  assert.equal(state.recent[0].status,'done',state.recent[0].error);assert.equal(uploads,2);assert.equal(creates,1)
+  const pic=state.pictures[0];assert.match(pic.src,/\.gif$/);assert.equal((await get(pic.src)).rawPayload.toString('ascii',0,3),'GIF');assert.deepEqual((await get(pic.videoSrc)).rawPayload,mp4)
+  const result=await ctx(pic.jobId);assert.deepEqual(result.videoParams,saved.videoParams);assert.deepEqual(result.videoOutput,{...await probe(join(f.directory,'media',basename(pic.videoSrc)),'mov'),resolution:'720p',seed:0})
+  assert.equal((await f.call('GET',pic.videoSrc,undefined,{cookie:''})).statusCode,401)
+  const zip=await get(`/api/roles/${r}/export.zip`);assert.match(zip.rawPayload.toString('latin1'),/001\.mp4/);assert.match(zip.rawPayload.toString('latin1'),/001\.gif/)
+  // 模板不引用 GIF 时只检查图片网关配置，不上传、不创建视频。
+  const still={...pair,template:'{{角色图1}}',images:role.refs};assert.equal((await f.post([still])).statusCode,503);f.token();await f.post([still]);state=await f.idle()
+  assert.equal(state.pictures.length,2);assert.equal(f.calls.length,1);assert.equal(uploads,2);assert.equal(creates,1)
+  await f.call('DELETE',`/api/pictures/${pic.id}`);assert.equal((await get(pic.videoSrc)).statusCode,404);assert.equal((await get(pic.src)).statusCode,404)
+  await f.call('DELETE',`/api/assets/action/${a}`,{pictureCount:1});assert.equal((await get(src)).statusCode,404);assert.equal((await get(mp4Of(src))).statusCode,404)
+  assert.equal((await get(sent)).statusCode,404)
+})
+test('GIF 仅限动作；批量导入保留标签且不调用云端，拒绝超长、损坏或缺少视频配置的请求',async t=>{
+  let calls=0;const f=await fixture(t,{videoRequest:()=>{calls++;throw Error('unexpected request')}}),a=randomUUID(),r=randomUUID()
+  for(const axis of ['role','style'])assert.equal((await f.call('PUT',`/api/assets/${axis}/${randomUUID()}`,{name:'x',refs:[motionRef]})).statusCode,400)
+  const upload=(id,data)=>f.call('PUT',`/api/import/actions/${id}?tag=循环`,data,{'content-type':'application/octet-stream'}),long=Buffer.from(motion)
+  const gce=Buffer.from([0x21,0xf9,4]);for(let i=long.indexOf(gce);i>=0;i=long.indexOf(gce,i+7))long.writeUInt16LE(2000,i+4)
+  assert.equal((await upload(randomUUID(),long)).statusCode,400);assert.equal((await upload(randomUUID(),motion.subarray(0,14))).statusCode,400)
+  const added=await upload(a,motion);assert.equal(added.statusCode,204,added.body);assert.deepEqual((await f.get()).actions[0].tags,['循环'])
+  await f.put('role',r,{refs:[ref]});f.token();assert.equal((await f.post([{roleId:r,actionId:a}])).statusCode,503)
+  assert.deepEqual((await f.get()).jobs,[]);assert.equal(calls,0)
+})
+
+test('Flash 显式视频模式、纯图片及 2.0 的边界',async t=>{
+  const videoEnv={SEEDANCE_MODEL:'doubao-seedance-2-5-flash',SEEDANCE_API_KEY:'unit-test'},requests=[]
+  const f=await fixture(t,{videoEnv,videoRequest:async(url,init)=>{
+    if(url.endsWith('/files'))return Response.json({download_url:'https://files.test/ref.mp4'})
+    if(init.method==='POST'){requests.push(JSON.parse(init.body));return Response.json({id:'cgt-test'})}
+    return Response.json({status:'failed',error:{message:'terminal'}})
+  }}),roleId=randomUUID(),actionId=randomUUID(),pair={roleId,actionId}
+  const role=(await f.put('role',roleId,{refs:[ref]})).roles[0],action=(await f.put('action',actionId,{refs:[motionRef]})).actions[0],gif=action.refs[0]
+  assert.equal((await f.get()).videoModesEnabled,true)
+  for(const videoMode of ['reference','extend','auto','edit']){
+    assert.equal((await f.post([{...pair,videoMode}])).statusCode,202)
+    const {id}= (await f.idle()).recent[0],ctx=(await f.call('GET',`/api/jobs/${id}/context`)).json(),req=requests.at(-1)
+    assert.equal(ctx.videoMode,videoMode);assert.equal(req.omni_reference_task_type,videoMode)
+    assert.equal(req.ratio,videoMode==='reference'?undefined:'adaptive')
+    assert.equal(req.duration,['edit','auto'].includes(videoMode)?-1:undefined)
+    assert.equal(Boolean(ctx.videoSources?.[gif]),['auto','edit'].includes(videoMode))
+  }
+  f.token();const still={...pair,template:'{{角色图1}}',images:role.refs}
+  assert.equal((await f.post([{...still,videoMode:'edit'}])).statusCode,400)
+  assert.equal((await f.post([{...pair,videoMode:'unknown'}])).statusCode,400)
+  assert.equal((await f.post([still])).statusCode,202);await f.idle()
+  assert.equal(f.calls.length,1);assert.equal(requests.length,4)
+  videoEnv.SEEDANCE_MODEL='doubao-seedance-2-0-mini';assert.equal((await f.get()).videoModesEnabled,false)
+  assert.equal((await f.post([{...pair,videoMode:'edit'}])).statusCode,400)
+  assert.equal((await f.post([pair])).statusCode,202);await f.idle();assert.equal(requests.length,5);assert.equal(requests.at(-1).omni_reference_task_type,undefined)
+})
+
+test('GIF 成品保留原视频帧时间戳，最高每 10 ms 一帧，不补帧',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'draw-gif-timing-'))
+  t.after(()=>rmSync(dir,{recursive:true,force:true}))
+  const timestamps=(file,isGif)=>JSON.parse(execFileSync('ffprobe',['-v','error',...(isGif?['-min_delay','0','-ignore_loop','1']:[]),'-select_streams','v:0','-show_entries','frame=best_effort_timestamp_time','-of','json',file])).frames.map(f=>Math.round(Number(f.best_effort_timestamp_time)*100))
+  for(const [rate,vfr] of [['8',false],['24',false],['30000/1001',false],['60',false],['100',false],['240',false],['24',true]]){
+    const mp4=join(dir,'source.mp4'),gif=join(dir,'output.gif')
+    execFileSync('ffmpeg',['-v','error','-y','-f','lavfi','-i',`testsrc2=s=32x32:r=${rate}:d=0.5`,...(vfr?['-vf','setpts=PTS+if(gte(N\\,3)\\,4\\,0)']:[]),'-fps_mode','vfr','-c:v','libx264',mp4])
+    const info=await previewGif(mp4,gif),end=Math.round(info.seconds*100)
+    assert.deepEqual(timestamps(gif,true),[...new Set(timestamps(mp4,false))].filter(ts=>ts<end),`${rate} fps; VFR=${vfr}`)
+  }
 })

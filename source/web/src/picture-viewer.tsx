@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import Lightbox, { useController, useLightboxState } from 'yet-another-react-lightbox'
 import 'yet-another-react-lightbox/styles.css'
-import { ChevronLeft, ChevronRight, Trash2, X } from 'lucide-react'
+import { ChevronLeft, ChevronRight, Film, Trash2, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { ResultCopy } from './result-copy'
@@ -9,10 +9,10 @@ import { ResultDownload } from './result-download'
 import type { Picture } from './matrix'
 import { RequestContext } from './request-context'
 
-type GallerySlide = { src:string; alt:string; jobId?:number|null }
-type Actions = { slides:GallerySlide[]; requestDelete?: (index:number) => void }
+type GallerySlide = { src:string; alt:string; jobId?:number|null; videoSrc?:string|null }
+type Actions = { slides:GallerySlide[]; requestDelete?: (index:number) => void; openVideo?: (index:number)=>void }
 
-function ViewerActions({ slides, requestDelete }: Actions) {
+function ViewerActions({ slides, requestDelete,openVideo }: Actions) {
   const { currentIndex } = useLightboxState()
   const {prev,next,close,subscribeSensors}=useController()
   useEffect(()=>{
@@ -32,6 +32,7 @@ function ViewerActions({ slides, requestDelete }: Actions) {
     {slides.length>1 && <Button size="icon-sm" variant="ghost" title="上一张" aria-label="上一张" onClick={()=>prev()}><ChevronLeft/></Button>}
     <span className="viewer-count" aria-live="polite">{currentIndex+1} / {slides.length}</span>
     {slides.length>1 && <Button size="icon-sm" variant="ghost" title="下一张" aria-label="下一张" onClick={()=>next()}><ChevronRight/></Button>}
+    {slides[currentIndex].videoSrc && openVideo && <Button size="icon-sm" variant="ghost" title="查看原视频" aria-label="查看原视频" onClick={()=>openVideo(currentIndex)}><Film/></Button>}
     <ResultCopy key={src} src={src} label={label}/>
     <ResultDownload src={src} label={label}/>
     {requestDelete && <Button size="icon-sm" variant="ghost" title="删除图片" aria-label={`删除：${label}`} onClick={()=>requestDelete(currentIndex)}><Trash2/></Button>}
@@ -48,7 +49,7 @@ function HistoryPane({slides}:{slides:GallerySlide[]}){
   </aside>
 }
 
-export function ImageGallery({slides,index,requestDelete,close}:Actions & {index:number;close:()=>void}) {
+export function ImageGallery({slides,index,requestDelete,openVideo,close}:Actions & {index:number;close:()=>void}) {
   const tap=useRef<{x:number;y:number}|null>(null)
   const history=slides[0]?.jobId!==undefined
   return <Lightbox open className={`picture-viewer${history?' with-history':''}`} close={close} index={index} slides={slides}
@@ -61,7 +62,7 @@ export function ImageGallery({slides,index,requestDelete,close}:Actions & {index
     on={{click:()=>{if(tap.current){tap.current=null;close()}}}}
     labels={{ Previous:'上一张', Next:'下一张', Close:'关闭预览' }}
     render={{ buttonPrev:()=>null, buttonNext:()=>null,controls:history?()=> <HistoryPane slides={slides}/>:undefined }}
-    toolbar={{buttons:[<ViewerActions key="actions" slides={slides} requestDelete={requestDelete}/>]}}/>
+    toolbar={{buttons:[<ViewerActions key="actions" slides={slides} requestDelete={requestDelete} openVideo={openVideo}/>]}}/>
 }
 
 type Props = { pictures: Picture[]; cell: string; deleteOnly: boolean; remove: (id:string) => Promise<void>; close: () => void }
@@ -71,8 +72,11 @@ export function PictureViewer({ pictures:initial, cell, deleteOnly, remove, clos
   // 结果按生成先后追加。刚打开看最新；从删除确认返回时看原图或邻图。
   const [index, setIndex] = useState(pictures.length - 1)
   const [confirming, setConfirming] = useState(deleteOnly)
-  const slides = useMemo(()=>pictures.map(({src,jobId}, i)=>({src,jobId,alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
-  if (!confirming) return <ImageGallery slides={slides} index={index} close={close} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>
+  const [original,setOriginal]=useState(false)
+  const slides = useMemo(()=>pictures.map(({src,jobId,videoSrc}, i)=>({src,jobId,videoSrc,alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
+  if(original)return <Dialog open onOpenChange={open=>{if(!open)setOriginal(false)}}><DialogContent className="max-h-[94dvh] sm:max-w-3xl"><DialogHeader><DialogTitle>原视频</DialogTitle><DialogDescription>{slides[index].alt}</DialogDescription></DialogHeader>
+    <video className="max-h-[70dvh] w-full" controls playsInline autoPlay src={slides[index].videoSrc!}/><DialogFooter><Button variant="outline" onClick={()=>setOriginal(false)}>返回预览</Button><Button asChild><a href={slides[index].videoSrc!} download>下载 MP4</a></Button></DialogFooter></DialogContent></Dialog>
+  if (!confirming) return <ImageGallery slides={slides} index={index} close={close} openVideo={i=>{setIndex(i);setOriginal(true)}} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>
 
   const picture = pictures[index]
   const cancel = () => {if(!deleting){setError('');if(deleteOnly)close();else setConfirming(false)}}

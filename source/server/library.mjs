@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs'
 import { extname, join } from 'node:path'
 import yazl from 'yazl'
 import { imageFormat } from './newapi.mjs'
+import {isGif,mp4Of} from './video-media.mjs'
 
 const bad=message=>Object.assign(new Error(message),{statusCode:400})
 
@@ -28,6 +29,11 @@ export function staticFormat(bytes) {
     i=next
   }
   return format
+}
+
+export function referenceFormat(bytes,axis){
+  if(axis==='action' && bytes.length>=13 && /^GIF8[79]a$/.test(bytes.toString('ascii',0,6)) && bytes.readUInt16LE(6) && bytes.readUInt16LE(8))return 'gif'
+  return staticFormat(bytes)
 }
 
 function safeName(text) {
@@ -57,8 +63,8 @@ export function registerExport(app,db,media) {
     out.once('close',()=>current?.destroy());zip.on('error',error=>out.destroy(error))
     for(const {ordinal,name,file,version} of rows){
       const base=String(ordinal).padStart(4,'0')+'-'+(safeName(name||'')||`动作 ${ordinal}`)
-      zip.addReadStreamLazy(`${base}/${String(version).padStart(3,'0')}${extname(file)}`,{compress:false},cb=>{
-        current=createReadStream(join(media,file));current.on('error',error=>out.destroy(error));cb(null,current)
+      for(const entry of isGif(file)?[file,mp4Of(file)]:[file])zip.addReadStreamLazy(`${base}/${String(version).padStart(3,'0')}${extname(entry)}`,{compress:false},cb=>{
+        current=createReadStream(join(media,entry));current.on('error',error=>out.destroy(error));cb(null,current)
       })
     }
     zip.end()

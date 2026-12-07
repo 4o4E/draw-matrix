@@ -16,13 +16,14 @@ function inputLimit(values,name){
   if(!/^\d+$/.test(raw)||!Number.isSafeInteger(value)||value<1)throw Object.assign(new Error(`${name} 必须是正整数（像素）。`),{statusCode:503})
   return value
 }
+export const readImageBounds=values=>({width:inputLimit(values,'NEWAPI_INPUT_MAX_WIDTH'),height:inputLimit(values,'NEWAPI_INPUT_MAX_HEIGHT')})
 export function readConfig(values) {
   const key = values.NEWAPI_API_KEY?.trim()
   if (!key) throw Object.assign(new Error('请配置 NEWAPI_API_KEY，再点击生成。'), {statusCode:503})
   const endpoint=values.NEWAPI_RESPONSES_URL?.trim()
   if(!endpoint || !URL.canParse(endpoint) || new URL(endpoint).protocol!=='https:')throw Object.assign(new Error('请配置完整的 HTTPS NEWAPI_RESPONSES_URL。'),{statusCode:503})
   return {endpoint,key,model:values.NEWAPI_IMAGE_MODEL || 'gpt-5.6-sol',toolModel:values.NEWAPI_IMAGE_TOOL_MODEL || 'gpt-image-2',
-    imageBounds:{width:inputLimit(values,'NEWAPI_INPUT_MAX_WIDTH'),height:inputLimit(values,'NEWAPI_INPUT_MAX_HEIGHT')}}
+    imageBounds:readImageBounds(values)}
 }
 export function imageFormat(bytes) {
   if (bytes.length>=24 && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) return 'png'
@@ -41,7 +42,7 @@ export function requestContent({role,action,instruction=defaultPrompt}) {
   return content
 }
 
-async function errorEnvelope(response){
+export async function errorEnvelope(response){
   // 错误响应可能是代理 HTML、大文件或回显的请求。只读取有界内容，不把整段响应写进日志。
   if(!response.body)return {}
   const reader=response.body.getReader(),chunks=[]
@@ -63,7 +64,7 @@ async function errorEnvelope(response){
   return {}
 }
 
-function gatewayError(response,data,summary,key,parts){
+export function gatewayError(response,data,summary,key,parts){
   const error=data?.response?.error??data?.error??data
   const message=typeof error==='string'?error:error?.message??data?.response?.incomplete_details?.reason??data?.incomplete_details?.reason
   const id=response.headers.get('x-oneapi-request-id')||response.headers.get('x-request-id')||data?.request_id||error?.request_id

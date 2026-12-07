@@ -7,9 +7,8 @@ import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { axisName, type Asset, type AssetKind } from './matrix'
 
-import { imageTypes, parseTags, TagField } from './library-tools'
+import { imageTypes, actionTypes, parseTags, TagField } from './library-tools'
 
-const formats=imageTypes.split(',')
 function pictureData(file: File): Promise<string> {
   return new Promise((resolve,reject)=>{
     const reader=new FileReader()
@@ -35,12 +34,13 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
   const imports=useRef(Promise.resolve())
   const noun=axisName[axis]
   const role = axis === 'role', action=axis==='action', style=axis==='style'
+  const formats=action?actionTypes:imageTypes
   const append=useCallback((files:File[])=>{
     if(!files.length || saving)return
     setReading(true)
     // 连续粘贴、拖入时按操作顺序追加，而不是按文件读取完成的顺序。
     const batch=imports.current.then(async()=>{
-      if(files.some(file=>!formats.includes(file.type))){setError('请选择 PNG、JPEG 或 WebP 图片。');return}
+      if(files.some(file=>!formats.split(',').includes(file.type))){setError(action?'请选择静态 PNG、JPEG、WebP 或 GIF。':'请选择静态 PNG、JPEG 或 WebP。');return}
       setError('')
       try{
         const images=await Promise.all(files.map(pictureData))
@@ -49,7 +49,7 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
     })
     imports.current=batch
     void batch.then(()=>{if(imports.current===batch)setReading(false)})
-  },[saving])
+  },[saving,action,formats])
   useEffect(()=>{
     // 新建时遮罩和弹窗都接收文件；编辑时只在图片区接收，关闭即撤销监听。
     const inScope=(e:Event)=>!asset || (e.target instanceof Node && zone.current?.contains(e.target))
@@ -105,7 +105,7 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
           <Button type="button" size="sm" variant="outline" disabled={saving} onClick={()=>picker.current?.click()}><Upload data-icon="inline-start"/>选择图片</Button>
           <span id="ref-hint" className="upload-hint">{reading?'正在读取图片…':dragging?`松开以添加${noun}参考图`:asset?'拖到这里，或粘贴图片':'拖到窗口任意处，或粘贴图片'}</span>
           <kbd className="paste-key">Ctrl / ⌘ + V</kbd>
-          <input ref={picker} id="ref-files" hidden type="file" accept={formats.join(',')} multiple disabled={saving} aria-invalid={!!error} onChange={e=>{append(Array.from(e.target.files ?? []));e.target.value=''}}/>
+          <input ref={picker} id="ref-files" hidden type="file" accept={formats} multiple disabled={saving} aria-invalid={!!error} onChange={e=>{append(Array.from(e.target.files ?? []));setError('');e.target.value=''}}/>
         </div>
         {!!refs.length && <div className="form-thumbs">{refs.map((src,i)=><div className="relative" key={i}><img alt={`参考图 ${i+1}`} src={src}/><button className="absolute top-0 right-0 rounded-full bg-background" type="button" aria-label={`移除参考图 ${i+1}`} onClick={()=>setRefs(refs.filter((_,j)=>j!==i))}><X size={14}/></button></div>)}</div>}{error && <FieldError>{error}</FieldError>}</Field>
       <Field><FieldLabel htmlFor="asset-name">{noun}名称{style?'':'（选填）'}</FieldLabel><Input autoComplete="off" id="asset-name" required={style} value={name} onChange={e=>setName(e.target.value)}/></Field>

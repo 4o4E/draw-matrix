@@ -1,15 +1,21 @@
 import { useEffect, useState } from 'react'
-import type { Part } from '../../server/composition.mjs'
+import { videoModes, type VideoMode, type VideoParameters, type Part } from '../../server/composition.mjs'
 
-export function RequestParts({content,imageLabels=[]}:{content:Part[];imageLabels?:string[]}){
+export function RequestParts({content,imageLabels=[],videoSources}:{content:Part[];imageLabels?:string[];videoSources?:Record<string,string>}){
   let image=0
   return <div className="context-input">{content.map((part,i)=>{
     if(part.type==='input_text')return <p key={i}>{part.text}</p>
     const label=imageLabels[image++]??`输入图 ${image}`
-    return <a key={i} href={part.image_url} target="_blank" rel="noreferrer"><figure><img src={part.image_url} alt={label}/><figcaption>{label}</figcaption></figure></a>
+    const href=videoSources?.[part.image_url]??(part.image_url.endsWith('.gif')?part.image_url.slice(0,-4)+'.mp4':part.image_url)
+    return <a key={i} href={href} target="_blank" rel="noreferrer"><figure><img src={part.image_url} alt={label}/><figcaption>{label}</figcaption></figure></a>
   })}</div>
 }
-export type Context={exact:boolean;model?:string;toolModel?:string;template?:string;style?:{id:string;name:string};content:Part[];imageLabels?:string[];retryOf?:number}
+export function VideoRequestSpecs({params}:{params:VideoParameters}){
+  return <p className="queue-summary"><strong>视频请求参数</strong><br/>
+    分辨率：{params.resolution??'模型默认（720p 档）'}；比例：{params.ratio==='adaptive'?'自适应':params.ratio??'模型默认'}；时长：{params.duration===-1?'自动（-1）':params.duration!==undefined?`${params.duration} 秒`:'模型默认'}；帧率：模型决定；音频：{params.generate_audio?'开启':'关闭'}</p>
+}
+type VideoOutput={width:number;height:number;seconds:number;fps?:number;frames?:number;resolution?:string;seed?:number}
+export type Context={exact:boolean;model?:string;toolModel?:string;template?:string;style?:{id:string;name:string};content:Part[];imageLabels?:string[];retryOf?:number;videoPrompt?:string;videoMode?:VideoMode;videoParams?:VideoParameters;videoOutput?:VideoOutput;videoSources?:Record<string,string>;remoteId?:string;resumable?:boolean}
 export function RequestContext({jobId,status,onLoad}:{jobId:number;status?:string;onLoad?:(context:Context)=>void}){
   const [context,setContext]=useState<Context|null>(null),[error,setError]=useState('')
   useEffect(()=>{
@@ -26,7 +32,11 @@ export function RequestContext({jobId,status,onLoad}:{jobId:number;status?:strin
   return <div className="request-record">
     {context.retryOf!==undefined && <p className="queue-summary">重试自任务 #{context.retryOf}</p>}
     {context.template!==undefined && <><p className="record-style">画风：{context.style?.name??'未选用'}</p><details><summary>当时的模板原文</summary><pre>{context.template}</pre></details></>}
-    {context.model && <p className="queue-summary">请求模型：{context.model}<br/>生图模型：{context.toolModel}</p>}
-    <h3>{context.exact?'实际请求顺序':'旧任务仅保存了部分输入'}</h3><RequestParts content={context.content} imageLabels={context.imageLabels}/>
+    {context.model && <p className="queue-summary">请求模型：{context.model}{context.toolModel && <><br/>生图模型：{context.toolModel}</>}{context.remoteId && <><br/>方舟任务号：{context.remoteId}</>}</p>}
+    {context.videoMode && <p className="queue-summary">视频模式：{videoModes[context.videoMode]}</p>}
+    {context.videoParams?<VideoRequestSpecs params={context.videoParams}/>:context.videoPrompt && <p className="queue-summary">旧任务未保存完整视频请求参数。</p>}
+    {context.videoOutput && <p className="queue-summary"><strong>实际成品（MP4）</strong><br/>{context.videoOutput.resolution && `${context.videoOutput.resolution} 档 · `}{context.videoOutput.width}×{context.videoOutput.height} · {Number(context.videoOutput.seconds.toFixed(3))} 秒{context.videoOutput.fps!==undefined && ` · ${Number(context.videoOutput.fps.toFixed(3))} fps`}{context.videoOutput.frames!==undefined && ` · ${context.videoOutput.frames} 帧`}{context.videoOutput.seed!==undefined && ` · 种子 ${context.videoOutput.seed}`}</p>}
+    {context.videoPrompt && <details><summary>发送给 Seedance 的提示词</summary><pre>{context.videoPrompt}</pre></details>}
+    <h3>{context.exact?'实际请求顺序':'旧任务仅保存了部分输入'}</h3><RequestParts content={context.content} imageLabels={context.imageLabels} videoSources={context.videoSources}/>
   </div>
 }

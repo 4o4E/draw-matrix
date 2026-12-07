@@ -132,7 +132,7 @@ function Studio() {
         const latest=pictures?.at(-1), count=pictures?.length ?? 0
         const label=`${cell} · 图 ${count}`
         const job=jobs.get(key), pending=job?.status==='queued'||job?.status==='running'
-        const generate=()=>void submit([{roleId:role.id,actionId:action.id}],!latest)
+        const generate=()=>{if(state.videoModesEnabled&&action.refs.some(src=>src.endsWith('.gif'))){setError('');setOverlay({kind:'plan',title:'生成设置',pairs:[pair],missingOnly:!latest})}else void submit([{roleId:role.id,actionId:action.id}],!latest)}
         const highlighted=batchHover && !busy && !pending && (batchHover.axis==='role'?role.id:action.id)===batchHover.id && (!batchHover.missingOnly || !latest)
         return <td className="tilebox" data-highlighted={highlighted || undefined} key={key}>
           {latest ? <button className="thumbnail" aria-label={`查看：${label}，共 ${count} 张`} onClick={()=>setOverlay({kind:'pictures',pictures:pictures!,cell,deleteOnly:false})}>
@@ -166,11 +166,11 @@ function Studio() {
         canRetry={jobs.get(`${selectedJob.roleId}:${selectedJob.actionId}`)?.id===selectedJob.id}
         retry={async()=>{try{await request(`/api/jobs/${selectedJob.id}/retry`,'POST')}catch(e){await reload();throw e}}}
         adjust={ctx=>{const role=roles.find(r=>r.id===selectedJob.roleId),action=state.actions.find(a=>a.id===selectedJob.actionId);if(!role||!action){close();return}
-          setError('');setOverlay({kind:'plan',title:`调整任务 #${selectedJob.id}`,pairs:[{role,action}],missingOnly:false,seed:{id:selectedJob.id,template:ctx.template,styleId:ctx.style?.id}})}}/>
+          setError('');setOverlay({kind:'plan',title:`调整任务 #${selectedJob.id}`,pairs:[{role,action}],missingOnly:false,seed:{id:selectedJob.id,template:ctx.template,styleId:ctx.style?.id,videoMode:ctx.videoMode}})}}/>
       : overlay && <Dialog open onOpenChange={open=>{if(!open && !busy)close()}}><DialogContent className={overlay.kind==='plan'?'generation-settings':'max-h-[90dvh] overflow-auto'}>
       {overlay.kind==='asset' && <AssetForm axis={overlay.axis} asset={overlay.asset} knownTags={knownTags} initialTag={selectedTag} instruction={state.instruction} save={asset=>save(overlay.axis,asset)} removal={overlay.asset && removalFor(overlay.axis,overlay.asset)} close={close}/>}
       {overlay.kind==='prompt' && <PromptEditor value={state.instruction} preset={state.defaultPrompt} save={instruction=>request('/api/prompt','PUT',{instruction})} close={close}/>}
-      {overlay.kind==='plan' && <GenerationSettings pairs={overlay.pairs} title={overlay.title} styles={state.styles} instruction={state.instruction} labels={labels} busy={busy} error={error} seed={overlay.seed} submit={inputs=>void submit(overlay.seed?inputs.map(p=>({...p,retryOf:overlay.seed!.id})):inputs,overlay.missingOnly)} close={close}/>}
+      {overlay.kind==='plan' && <GenerationSettings pairs={overlay.pairs} title={overlay.title} styles={state.styles} instruction={state.instruction} videoModesEnabled={state.videoModesEnabled} labels={labels} busy={busy} error={error} seed={overlay.seed} submit={inputs=>void submit(overlay.seed?inputs.map(p=>({...p,retryOf:overlay.seed!.id})):inputs,overlay.missingOnly)} close={close}/>}
     </DialogContent></Dialog>}</div>
 }
 

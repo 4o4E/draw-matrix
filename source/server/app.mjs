@@ -6,8 +6,10 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync,
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { defaultConcurrency, defaultPrompt, generateImage, requestContent } from './newapi.mjs'
-import { cleanTags, registerExport, staticFormat } from './library.mjs'
-import { compileTemplate, initialTemplate } from './composition.mjs'
+import { cleanTags, registerExport, referenceFormat } from './library.mjs'
+import {arkClient,supportsVideoMode,videoPrompt} from './seedance.mjs'
+import {isGif,mp4Of,editMp4Of,editVideoSources,prepareGif,previewGif,probe} from './video-media.mjs'
+import { compileTemplate, initialTemplate, usesVideo, videoModes, videoParameters } from './composition.mjs'
 import { protect } from './access.mjs'
 
 const invalid=(message,statusCode=400)=>Object.assign(new Error(message),{statusCode})
@@ -23,7 +25,7 @@ function* inputRefs(raw) {
     for(const part of input.content)if(part.type==='input_image'){
       yield part.image_url
       // 尚在准备或中途失败的任务也可能已写出部分缩图；按相同规则保护及回收。
-      if(input.imageBounds)yield scaledRef(part.image_url,input.imageBounds)
+      if(input.imageBounds&&!isGif(part.image_url))yield scaledRef(part.image_url,input.imageBounds)
     }
   }else{
     yield* input.role.refs
@@ -31,7 +33,7 @@ function* inputRefs(raw) {
   }
 }
 
-export function createApp({directory,dist,config,loginToken,concurrency=defaultConcurrency,generate=generateImage}) {
+export function createApp({directory,dist,config,getVideoProfile,loginToken,concurrency=defaultConcurrency,generate=generateImage,videoRequest=fetch,videoPollMs=5000}) {
   const app=Fastify({logger:{level:'error'},bodyLimit:64*1024*1024})
   protect(app,loginToken)
   const media=join(directory,'media'); mkdirSync(media,{recursive:true})
@@ -52,16 +54,18 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   if(!db.prepare('PRAGMA table_info(pictures)').all().some(c=>c.name==='jobId'))
     db.exec('ALTER TABLE pictures ADD COLUMN jobId INTEGER REFERENCES jobs(id)')
   db.exec('CREATE INDEX IF NOT EXISTS picture_job ON pictures(jobId) WHERE jobId IS NOT NULL')
+  if(!db.prepare('PRAGMA table_info(jobs)').all().some(c=>c.name==='remoteId'))db.exec('ALTER TABLE jobs ADD COLUMN remoteId TEXT')
+  const setRemote=db.prepare('UPDATE jobs SET remoteId=? WHERE id=?'),stopping=new AbortController()
   const asset=db.prepare('SELECT * FROM assets WHERE id=?'), allAssets=db.prepare(`SELECT *,CASE WHEN axis='action' THEN
     (SELECT json_group_array(tag) FROM action_tags WHERE actionId=assets.id) END AS tags FROM assets ORDER BY rowid`)
   const clearTags=db.prepare('DELETE FROM action_tags WHERE actionId=?'),addTag=db.prepare('INSERT INTO action_tags(actionId,tag) VALUES(?,?)')
   const save=db.prepare('INSERT INTO assets(id,axis,name,prompt,refs) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,refs=excluded.refs')
-  const allPics=db.prepare("SELECT id,roleId,actionId,jobId,'/media/'||file AS src FROM pictures ORDER BY rowid")
+  const allPics=db.prepare("SELECT id,roleId,actionId,jobId,'/media/'||file AS src,CASE WHEN file LIKE '%.gif' THEN '/media/'||substr(file,1,length(file)-4)||'.mp4' END AS videoSrc FROM pictures ORDER BY rowid")
   const lastJobs=db.prepare(`SELECT j.id,j.roleId,j.actionId,j.status,j.error FROM jobs j JOIN (SELECT max(id) AS id FROM jobs GROUP BY roleId,actionId) t ON t.id=j.id WHERE j.status!='done' ORDER BY j.id`)
   const recent=db.prepare("SELECT id,roleId,actionId,status,error FROM jobs WHERE status IN ('done','failed') ORDER BY id DESC LIMIT 20")
   const next=db.prepare("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"), mark=db.prepare('UPDATE jobs SET status=?,error=? WHERE id=?')
   const enqueue=db.prepare("INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,'queued',?)")
-  const jobContext=db.prepare('SELECT input FROM jobs WHERE id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
+  const jobContext=db.prepare('SELECT j.input,j.remoteId,p.file FROM jobs j LEFT JOIN pictures p ON p.jobId=j.id WHERE j.id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
   const active=db.prepare("SELECT 1 FROM jobs WHERE roleId=? AND actionId=? AND status IN ('queued','running')"), filled=db.prepare('SELECT 1 FROM pictures WHERE roleId=? AND actionId=? LIMIT 1')
   const jobById=db.prepare('SELECT * FROM jobs WHERE id=?'),latestId=db.prepare('SELECT id FROM jobs WHERE roleId=? AND actionId=? ORDER BY id DESC LIMIT 1')
   const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file,jobId) VALUES(?,?,?,?,?)')
@@ -70,15 +74,18 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   function state() {
     const groups={role:[],action:[],style:[]}
     for(const {id,axis,name,prompt,refs,tags} of allAssets.all())groups[axis].push({id,...(name && {name}),prompt,refs:JSON.parse(refs),...(tags && {tags:JSON.parse(tags)})})
-    return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency}
+    return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency,videoModesEnabled:supportsVideoMode(getVideoProfile())}
   }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');try {const value=fn();db.exec('COMMIT');return value} catch(e){db.exec('ROLLBACK');throw e}
   }
   async function execute(job) {
+      const outputFiles=[]
+      let input
       try {
-        const input=JSON.parse(job.input),current=config()
-        const cfg=input.retryOf?{...current,model:input.model??current.model,toolModel:input.toolModel??current.toolModel}:current
+        input=JSON.parse(job.input)
+        const video=input.kind==='video',current=config(input.kind),cfg={...current,model:input.model??current.model,toolModel:input.toolModel??current.toolModel,profile:input.profile??current.profile}
+        if(video && input.endpoint && input.endpoint!==current.endpoint)throw Error('Seedance 端点已改变，不能向新地址发送旧任务；请恢复配置，或调整后创建新任务。')
         let content=input.content
         if(!content){
           // 旧队列未保存完整请求，按该任务提交时的规则还原；不套用新的覆盖规则。
@@ -88,19 +95,36 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
         input.content=content
         if(input.imageBounds && input.resized===undefined){
           const images=new Map()
-          for(const p of content)if(p.type==='input_image')images.set(p.image_url,scaledRef(p.image_url,input.imageBounds))
+          for(const p of content)if(p.type==='input_image'&&!isGif(p.image_url))images.set(p.image_url,scaledRef(p.image_url,input.imageBounds))
           input.resized=images.size?await resizer.run({media,images,...input.imageBounds}):null
         }
+        if((input.videoMode==='edit'||input.videoMode==='auto')&&!input.videoSources)input.videoSources=await editVideoSources(media,content)
+        // 旧任务若需重新提交，沿用当时的模式；仅续查的任务不能补写未经记录的请求参数。
+        if(video&&!job.remoteId&&!input.videoParams)input.videoParams=videoParameters(input.videoMode??(supportsVideoMode(cfg.profile)?'reference':undefined))
         // 历史与原样重试使用发送的同一份文件，素材库始终保留原图。
-        saveContext.run(JSON.stringify({...input,model:cfg.model,toolModel:cfg.toolModel}),job.id)
-        const {bytes,format}=await generate(sentContent(input),media,cfg)
-        const id=randomUUID(),file=`${id}.${format}`
-        writeFileSync(join(media,file),bytes,{flag:'wx'})
-        try {transaction(()=>{record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})} catch(e){unlinkSync(join(media,file));throw e}
+        Object.assign(input,{model:cfg.model,toolModel:cfg.toolModel})
+        saveContext.run(JSON.stringify(input),job.id)
+        const actual=sentContent(input),id=randomUUID()
+        let file
+        if(video){
+          const client=arkClient(cfg,actual,stopping.signal,videoRequest)
+          let remoteId=job.remoteId
+          if(!remoteId){remoteId=await client.submit(media,input);setRemote.run(remoteId,job.id);revision++}
+          file=id+'.gif';const gif=join(media,file),mp4=mp4Of(gif);outputFiles.push(gif,mp4)
+          const result=await client.download(remoteId,mp4,videoPollMs)
+          input.videoOutput={...result,...await previewGif(mp4,gif)}
+        }else{
+          const {bytes,format}=await generate(actual,media,cfg)
+          file=`${id}.${format}`;writeFileSync(join(media,file),bytes,{flag:'wx'});outputFiles.push(join(media,file))
+        }
+        transaction(()=>{if(video)saveContext.run(JSON.stringify(input),job.id);record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})
       } catch(e) {
+        for(const file of outputFiles)rmSync(file,{force:true})
+        if(closing && input?.kind==='video')return
+        if(e.terminal){input.remoteTerminal=true;saveContext.run(JSON.stringify(input),job.id)}
         // 上游可能已计费。一次点击最多发一次请求，超时或断流后保留失败状态。
         const code=e.cause?.code??e.code
-        const reason=e.statusCode===503 || e.message?.startsWith('New API ') || e.message?.startsWith('输入图无法读取或缩放') ? e.message : e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
+        const reason=e.statusCode===503 || /^(?:New API |Seedance |输入图无法读取或缩放|视频处理失败)/.test(e.message) ? e.message : input?.kind==='video'?'Seedance 网络连接或本地文件处理失败。已保存的方舟任务号可继续查询；未自动重新提交。':e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
         mark.run('failed',reason,job.id)
         app.log.error({jobId:job.id,reason},'generation.failed')
       }
@@ -130,7 +154,10 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     const row=jobContext.get(req.params.id)
     if(!row)throw invalid('任务不存在。',404)
     const input=JSON.parse(row.input)
-    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf}
+    const video=input.kind==='video'
+    const outputFile=video&&row.file&&join(media,mp4Of(row.file))
+    const videoOutput=input.videoOutput??(outputFile&&existsSync(outputFile)?await probe(outputFile,'mov'):undefined)
+    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf,...(video&&{videoPrompt:videoPrompt(input.content),videoMode:input.videoMode??(supportsVideoMode(input.profile)?'reference':undefined),videoParams:input.videoParams,videoOutput,videoSources:input.videoSources,remoteId:row.remoteId,resumable:!!row.remoteId&&!input.remoteTerminal})}
     // 旧任务没有保存组装后的请求，只展示当时确实记录的素材和文字。
     const content=[]
     if(input.instruction)content.push({type:'input_text',text:input.instruction})
@@ -145,6 +172,10 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   function storeRef(bytes,format,created) {
     const file=`${randomUUID()}.${format}`;writeFileSync(join(media,file),bytes,{flag:'wx'});created.push(file);return `/media/${file}`
   }
+  async function convertRefs(created){
+    for(const file of created.filter(isGif)){created.push(mp4Of(file));await prepareGif(join(media,file))}
+  }
+  function discard(files){for(const file of files)rmSync(join(media,file),{force:true})}
   function saveAsset(id,axis,name,prompt,refs,tags) {
     transaction(()=>{
       save.run(id,axis,name||null,prompt,JSON.stringify(refs))
@@ -160,11 +191,13 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     const {id}=req.params
     if(!uuid.test(id) || !Buffer.isBuffer(req.body))throw invalid('请选择图片文件。')
     const values=req.query.tag,tags=cleanTags(values===undefined?[]:Array.isArray(values)?values:[values])
-    const format=staticFormat(req.body)
+    const format=referenceFormat(req.body,'action')
     if(asset.get(id))throw invalid('此动作已存在。',409)
     const created=[]
-    try{saveAsset(id,'action',null,'',[storeRef(req.body,format,created)],tags)}
-    catch(e){for(const file of created)unlinkSync(join(media,file));throw e}
+    try{const refs=[storeRef(req.body,format,created)];if(format==='gif')await convertRefs(created)
+      if(asset.get(id))throw invalid('此动作已存在。',409)
+      saveAsset(id,'action',null,'',refs,tags)}
+    catch(e){discard(created);throw e}
     revision++;return reply.code(204).send()
   })
   app.put('/api/assets/:axis/:id',async(req)=>{
@@ -181,14 +214,18 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
         if(existing.has(ref))return ref
         if(typeof ref!=='string')throw invalid('参考图格式无效。')
         const comma=ref.indexOf(','),header=ref.slice(0,comma)
-        if(!/^data:image\/(png|jpeg|webp);base64$/.test(header))throw invalid('请选择 PNG、JPEG 或 WebP 图片。')
-        const bytes=Buffer.from(ref.slice(comma+1),'base64'),format=staticFormat(bytes)
+        if(!/^data:image\/(png|jpeg|webp|gif);base64$/.test(header))throw invalid('不支持此参考素材格式。')
+        const bytes=Buffer.from(ref.slice(comma+1),'base64'),format=referenceFormat(bytes,axis)
         if(header!==`data:image/${format};base64`)throw invalid('参考图内容与格式不匹配。')
         return storeRef(bytes,format,created)
       })
+      if(created.some(isGif)){
+        await convertRefs(created)
+        if(JSON.stringify(asset.get(id))!==JSON.stringify(old))throw invalid('转换期间素材已修改，请刷新后重试。',409)
+      }
       saveAsset(id,axis,name,prompt,refs,tags)
       for(const src of refs)existing.delete(src)
-    } catch(e){for(const file of created)unlinkSync(join(media,file));throw e}
+    } catch(e){discard(created);throw e}
     revision++;cleanMedia(existing);return state()
   })
   function cleanMedia(candidates){
@@ -199,7 +236,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     for(const {file} of db.prepare('SELECT file FROM pictures').iterate())candidates.delete('/media/'+file)
     for(const src of candidates){
       const name=basename(src)
-      if(src===`/media/${name}` && name!=='.' && name!=='..' && name)rmSync(join(media,name),{force:true})
+      if(src===`/media/${name}` && name!=='.' && name!=='..' && name)discard(isGif(name)?[name,mp4Of(name),editMp4Of(name)]:[name])
     }
   }
   app.delete('/api/assets/:axis/:id',async req=>{
@@ -236,15 +273,16 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     transaction(()=>{
       const job=retrySource(req.params.id),input=JSON.parse(job.input)
       if(!input.content)throw invalid('旧任务未保存完整请求，请使用当前素材调整后生成。',409)
-      config()
-      enqueue.run(job.roleId,job.actionId,JSON.stringify({...input,retryOf:job.id}))
+      config(input.kind)
+      const {remoteTerminal,...snapshot}=input
+      const {lastInsertRowid}=enqueue.run(job.roleId,job.actionId,JSON.stringify({...snapshot,retryOf:job.id}))
+      if(job.remoteId&&!remoteTerminal)setRemote.run(job.remoteId,lastInsertRowid)
     })
     revision++;startWorker();reply.code(202);return state()
   })
   app.post('/api/jobs',async(req,reply)=>{
     const {pairs,missingOnly}=req.body??{}
     if(!Array.isArray(pairs)||!pairs.length||typeof missingOnly!=='boolean')throw invalid('未选择有效的组合。')
-    const {imageBounds}=config() // 点击时固定上限，排队期间修改配置只影响之后提交的任务。
     transaction(()=>{for(const pair of pairs){
       const {roleId,actionId}=pair??{}
       if(typeof roleId!=='string'||typeof actionId!=='string')throw invalid('组合无效。')
@@ -271,15 +309,23 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
         if(!Array.isArray(pair.images)||images.length!==pair.images.length||images.some((p,i)=>p.image_url!==pair.images[i])||style?.name!==pair.styleName)
           throw invalid('参考素材已变化，请重新打开生成设置核对。',409)
       }
-      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}}),imageBounds,retryOf:pair.retryOf}))
+      const kind=usesVideo(compiled.content)?'video':'image',cfg=config(kind)
+      const selectable=kind==='video'&&supportsVideoMode(cfg.profile)
+      if(pair.videoMode!==undefined&&(!selectable||typeof pair.videoMode!=='string'||!Object.hasOwn(videoModes,pair.videoMode)))throw invalid('所选视频模式不适用于当前模型或参考素材。')
+      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}}),imageBounds:cfg.imageBounds,retryOf:pair.retryOf,
+        ...(kind==='video'&&{kind,model:cfg.model,profile:cfg.profile,endpoint:cfg.endpoint,videoParams:videoParameters(selectable?pair.videoMode??'edit':undefined)}),...(selectable&&{videoMode:pair.videoMode??'edit'})}))
     }})
     revision++;startWorker();reply.code(202);return state()
   })
   app.delete('/api/pictures/:id',async(req)=>{
     const pic=db.prepare('SELECT file FROM pictures WHERE id=?').get(req.params.id)
     if(!pic)throw invalid('图片已不存在。',404)
-    db.prepare('DELETE FROM pictures WHERE id=?').run(req.params.id);revision++;unlinkSync(join(media,pic.file));return state()
+    db.prepare('DELETE FROM pictures WHERE id=?').run(req.params.id);revision++;discard(isGif(pic.file)?[pic.file,mp4Of(pic.file)]:[pic.file]);return state()
   })
-  app.addHook('onClose',async()=>{closing=true;await Promise.all(running);await resizer.destroy();db.close()})
-  return {app,resume(){db.prepare("UPDATE jobs SET status='failed',error='上次运行中断，未自动重试。' WHERE status='running'").run();startWorker()}}
+  app.addHook('onClose',async()=>{closing=true;stopping.abort();await Promise.all(running);await resizer.destroy();db.close()})
+  return {app,resume(){
+    // 已取到方舟任务号只续查；创建结果未知时不能安全地重复计费请求。
+    db.exec("UPDATE jobs SET status='queued' WHERE status='running' AND remoteId IS NOT NULL; UPDATE jobs SET status='failed',error='上次运行中断，未自动重试。' WHERE status='running'")
+    startWorker()
+  }}
 }

@@ -58,8 +58,8 @@ export function JobContext({job,pair,canRetry,retry,adjust,close}:{job:Job;pair:
   return <Dialog open onOpenChange={open=>{if(!open && !sending)close()}}><DialogContent className="job-context" showCloseButton={!sending}>
     <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{pair} · {statuses[job.status]}</DialogDescription></DialogHeader>
     {job.error && <p className="job-error break-words"><strong>失败原因：</strong>{job.error}</p>}
-    {job.status==='failed' && (canRetry?<div className="grid gap-2"><p className="queue-summary">重试会创建新任务，可能再次计费。也可使用当前素材调整后生成。</p>
-      <div className="flex flex-wrap gap-2"><Button disabled={!context?.exact||sending} onClick={async()=>{setSending(true);setIssue('');try{await retry();close()}catch(e){setIssue(e instanceof Error?e.message:'重试提交失败')}finally{setSending(false)}}}>{sending?'正在提交…':'按原请求重试'}</Button>
+    {job.status==='failed' && (canRetry?<div className="grid gap-2"><p className="queue-summary">{context?.resumable?'继续获取原视频只查询已有方舟任务，不重新生成。调整后生成会创建新任务。':'重试会创建新任务，可能再次计费。也可使用当前素材调整后生成。'}</p>
+      <div className="flex flex-wrap gap-2"><Button disabled={!context?.exact||sending} onClick={async()=>{setSending(true);setIssue('');try{await retry();close()}catch(e){setIssue(e instanceof Error?e.message:'重试提交失败')}finally{setSending(false)}}}>{sending?'正在提交…':context?.resumable?'继续获取原视频':'按原请求重试'}</Button>
       <Button variant="outline" disabled={!context||sending} onClick={()=>context && adjust(context)}>调整后生成</Button></div>{issue && <p className="job-error" role="alert">{issue}</p>}</div>:<p className="queue-summary">此格已有更新的任务。</p>)}
     <RequestContext jobId={job.id} status={job.status} onLoad={setContext}/>
   </DialogContent></Dialog>
