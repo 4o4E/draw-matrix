@@ -1,14 +1,26 @@
 import Fastify from 'fastify'
 import serveStatic from '@fastify/static'
 import { DatabaseSync } from 'node:sqlite'
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync, unlinkSync } from 'node:fs'
-import { join } from 'node:path'
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync } from 'node:fs'
+import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
-import { defaultConcurrency, defaultPrompt, generateImage, imageFormat, requestContent } from './newapi.mjs'
+import { defaultConcurrency, defaultPrompt, generateImage, requestContent } from './newapi.mjs'
+import { cleanTags, registerExport, staticFormat } from './library.mjs'
+import { compileTemplate, initialTemplate } from './composition.mjs'
 import { protect } from './access.mjs'
 
 const invalid=(message,statusCode=400)=>Object.assign(new Error(message),{statusCode})
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+function* inputRefs(raw) {
+  const input=JSON.parse(raw)
+  if(input.content){
+    for(const part of input.content)if(part.type==='input_image')yield part.image_url
+  }else{
+    yield* input.role.refs
+    yield* input.action.refs
+  }
+}
 
 export function createApp({directory,dist,config,loginToken,concurrency=defaultConcurrency,generate=generateImage}) {
   const app=Fastify({logger:false,bodyLimit:64*1024*1024})
@@ -19,28 +31,35 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   const db=new DatabaseSync(join(directory,'matrix.sqlite'))
   db.exec(`PRAGMA journal_mode=WAL; PRAGMA foreign_keys=ON;
     CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, axis TEXT NOT NULL, name TEXT, prompt TEXT NOT NULL, refs TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS action_tags(actionId TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY(actionId,tag)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, roleId TEXT NOT NULL REFERENCES assets, actionId TEXT NOT NULL REFERENCES assets,
       status TEXT NOT NULL, input TEXT NOT NULL, error TEXT);
     CREATE UNIQUE INDEX IF NOT EXISTS active_pair ON jobs(roleId,actionId) WHERE status IN ('queued','running');
     CREATE INDEX IF NOT EXISTS job_history ON jobs(roleId,actionId,id DESC);
     CREATE TABLE IF NOT EXISTS pictures(id TEXT PRIMARY KEY, roleId TEXT NOT NULL REFERENCES assets, actionId TEXT NOT NULL REFERENCES assets, file TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS picture_pair ON pictures(roleId,actionId);`)
-  const asset=db.prepare('SELECT * FROM assets WHERE id=?'), allAssets=db.prepare('SELECT * FROM assets ORDER BY rowid')
+  // 旧图没有可靠的任务对应关系（历史版本可单独删除），保持 NULL，不按时间或序号猜测。
+  if(!db.prepare('PRAGMA table_info(pictures)').all().some(c=>c.name==='jobId'))
+    db.exec('ALTER TABLE pictures ADD COLUMN jobId INTEGER REFERENCES jobs(id)')
+  db.exec('CREATE INDEX IF NOT EXISTS picture_job ON pictures(jobId) WHERE jobId IS NOT NULL')
+  const asset=db.prepare('SELECT * FROM assets WHERE id=?'), allAssets=db.prepare(`SELECT *,CASE WHEN axis='action' THEN
+    (SELECT json_group_array(tag) FROM action_tags WHERE actionId=assets.id) END AS tags FROM assets ORDER BY rowid`)
+  const clearTags=db.prepare('DELETE FROM action_tags WHERE actionId=?'),addTag=db.prepare('INSERT INTO action_tags(actionId,tag) VALUES(?,?)')
   const save=db.prepare('INSERT INTO assets(id,axis,name,prompt,refs) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,refs=excluded.refs')
-  const allPics=db.prepare("SELECT id,roleId,actionId,'/media/'||file AS src FROM pictures ORDER BY rowid")
+  const allPics=db.prepare("SELECT id,roleId,actionId,jobId,'/media/'||file AS src FROM pictures ORDER BY rowid")
   const lastJobs=db.prepare(`SELECT j.id,j.roleId,j.actionId,j.status,j.error FROM jobs j JOIN (SELECT max(id) AS id FROM jobs GROUP BY roleId,actionId) t ON t.id=j.id WHERE j.status!='done' ORDER BY j.id`)
   const recent=db.prepare("SELECT id,roleId,actionId,status,error FROM jobs WHERE status IN ('done','failed') ORDER BY id DESC LIMIT 20")
   const next=db.prepare("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"), mark=db.prepare('UPDATE jobs SET status=?,error=? WHERE id=?')
   const enqueue=db.prepare("INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,'queued',?)")
   const jobContext=db.prepare('SELECT input FROM jobs WHERE id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
   const active=db.prepare("SELECT 1 FROM jobs WHERE roleId=? AND actionId=? AND status IN ('queued','running')"), filled=db.prepare('SELECT 1 FROM pictures WHERE roleId=? AND actionId=? LIMIT 1')
-  const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file) VALUES(?,?,?,?)')
+  const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file,jobId) VALUES(?,?,?,?,?)')
   let revision=Date.now(), closing=false
   const running=new Set()
   function state() {
-    const roles=[],actions=[]
-    for (const {id,axis,name,prompt,refs} of allAssets.all()) (axis==='role'?roles:actions).push({id,...(name && {name}),prompt,refs:JSON.parse(refs)})
-    return {revision,roles,actions,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency}
+    const groups={role:[],action:[],style:[]}
+    for(const {id,axis,name,prompt,refs,tags} of allAssets.all())groups[axis].push({id,...(name && {name}),prompt,refs:JSON.parse(refs),...(tags && {tags:JSON.parse(tags)})})
+    return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency}
   }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');try {const value=fn();db.exec('COMMIT');return value} catch(e){db.exec('ROLLBACK');throw e}
@@ -55,11 +74,11 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
           if(input.action.prompt)content.push({type:'input_text',text:`动作要求：${input.action.prompt}`})
         }
         // 保存公开模型名和有序输入，与发往网关的内容共用来源；不存令牌或图片编码。
-        saveContext.run(JSON.stringify({content,model:cfg.model,toolModel:cfg.toolModel}),job.id)
+        saveContext.run(JSON.stringify({...input,content,model:cfg.model,toolModel:cfg.toolModel}),job.id)
         const {bytes,format}=await generate(content,media,cfg)
         const id=randomUUID(),file=`${id}.${format}`
         writeFileSync(join(media,file),bytes,{flag:'wx'})
-        try {transaction(()=>{record.run(id,job.roleId,job.actionId,file);mark.run('done',null,job.id)})} catch(e){unlinkSync(join(media,file));throw e}
+        try {transaction(()=>{record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})} catch(e){unlinkSync(join(media,file));throw e}
       } catch(e) {
         // 上游可能已计费。一次点击最多发一次请求，超时或断流后保留失败状态。
         const reason=e.statusCode===503 || e.message?.startsWith('New API ') ? e.message : e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : '生成未完成：请检查网关连接、TLS 证书和本机存储。未自动重试。'
@@ -91,7 +110,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     const row=jobContext.get(req.params.id)
     if(!row)throw invalid('任务不存在。',404)
     const input=JSON.parse(row.input)
-    if(input.content)return {exact:true,content:input.content,model:input.model,toolModel:input.toolModel}
+    if(input.content)return {exact:true,content:input.content,model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels}
     // 旧任务没有保存组装后的请求，只展示当时确实记录的素材和文字。
     const content=[]
     if(input.instruction)content.push({type:'input_text',text:input.instruction})
@@ -102,26 +121,90 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     if(input.action.prompt)content.push({type:'input_text',text:input.action.prompt})
     return {exact:false,content}
   })
+  registerExport(app,db,media)
+  function storeRef(bytes,format,created) {
+    const file=`${randomUUID()}.${format}`;writeFileSync(join(media,file),bytes,{flag:'wx'});created.push(file);return `/media/${file}`
+  }
+  function saveAsset(id,axis,name,prompt,refs,tags) {
+    transaction(()=>{
+      save.run(id,axis,name||null,prompt,JSON.stringify(refs))
+      if(tags!==undefined){
+        clearTags.run(id)
+        for(const tag of tags)addTag.run(id,tag)
+      }
+    })
+  }
+  // 一张文件对应一行；浏览器按所选顺序逐个上传，不让整批共用一个请求体大小限制。
+  app.addContentTypeParser('application/octet-stream',{parseAs:'buffer'},(_req,body,done)=>done(null,body))
+  app.put('/api/import/actions/:id',async(req,reply)=>{
+    const {id}=req.params
+    if(!uuid.test(id) || !Buffer.isBuffer(req.body))throw invalid('请选择图片文件。')
+    const values=req.query.tag,tags=cleanTags(values===undefined?[]:Array.isArray(values)?values:[values])
+    const format=staticFormat(req.body)
+    if(asset.get(id))throw invalid('此动作已存在。',409)
+    const created=[]
+    try{saveAsset(id,'action',null,'',[storeRef(req.body,format,created)],tags)}
+    catch(e){for(const file of created)unlinkSync(join(media,file));throw e}
+    revision++;return reply.code(204).send()
+  })
   app.put('/api/assets/:axis/:id',async(req)=>{
     const {axis,id}=req.params,body=req.body
-    if (!uuid.test(id) || !['role','action'].includes(axis) || !Array.isArray(body?.refs)) throw invalid('素材格式无效。')
+    if (!uuid.test(id) || !['role','action','style'].includes(axis) || !Array.isArray(body?.refs)) throw invalid('素材格式无效。')
     const name=typeof body.name==='string'?body.name.trim():'',prompt=typeof body.prompt==='string'?body.prompt.trim():''
-    if (!body.refs.length && (axis==='role' || !prompt)) throw invalid('角色需要参考图；动作需要参考图或提示词。')
+    if(axis==='style' && !name)throw invalid('请填写画风名称。')
+    if (!body.refs.length && (axis==='role' || !prompt)) throw invalid('角色需要参考图；动作和画风需要参考图或提示词。')
     const old=asset.get(id),existing=new Set(old?JSON.parse(old.refs):[]),created=[]
     if(old && old.axis!==axis)throw invalid('素材类型不匹配。')
+    const tags=axis==='action' && body.tags!==undefined ? cleanTags(body.tags) : undefined
     try {
       const refs=body.refs.map(ref=>{
         if(existing.has(ref))return ref
         if(typeof ref!=='string')throw invalid('参考图格式无效。')
         const comma=ref.indexOf(','),header=ref.slice(0,comma)
         if(!/^data:image\/(png|jpeg|webp);base64$/.test(header))throw invalid('请选择 PNG、JPEG 或 WebP 图片。')
-        const bytes=Buffer.from(ref.slice(comma+1),'base64'),format=imageFormat(bytes)
-        if(!format || header!==`data:image/${format};base64`)throw invalid('参考图内容与格式不匹配。')
-        const file=`${randomUUID()}.${format}`;writeFileSync(join(media,file),bytes,{flag:'wx'});created.push(file);return `/media/${file}`
+        const bytes=Buffer.from(ref.slice(comma+1),'base64'),format=staticFormat(bytes)
+        if(header!==`data:image/${format};base64`)throw invalid('参考图内容与格式不匹配。')
+        return storeRef(bytes,format,created)
       })
-      save.run(id,axis,name||null,axis==='action'?prompt:'',JSON.stringify(refs))
+      saveAsset(id,axis,name,prompt,refs,tags)
+      for(const src of refs)existing.delete(src)
     } catch(e){for(const file of created)unlinkSync(join(media,file));throw e}
-    revision++;return state()
+    revision++;cleanMedia(existing);return state()
+  })
+  function cleanMedia(candidates){
+    if(!candidates.size)return
+    // 任务持有当次实际用过的原图；修改或删除预设不会让历史图片失效。
+    for(const {refs} of db.prepare('SELECT refs FROM assets').iterate())for(const src of JSON.parse(refs))candidates.delete(src)
+    for(const {input} of db.prepare('SELECT input FROM jobs').iterate())for(const src of inputRefs(input))candidates.delete(src)
+    for(const {file} of db.prepare('SELECT file FROM pictures').iterate())candidates.delete('/media/'+file)
+    for(const src of candidates){
+      const name=basename(src)
+      if(src===`/media/${name}` && name!=='.' && name!=='..' && name)rmSync(join(media,name),{force:true})
+    }
+  }
+  app.delete('/api/assets/:axis/:id',async req=>{
+    const {axis,id}=req.params,entry=asset.get(id)
+    if(!entry || entry.axis!==axis)throw invalid('素材不存在。',404)
+    if(axis==='style'){
+      db.prepare('DELETE FROM assets WHERE id=?').run(id);revision++
+      cleanMedia(new Set(JSON.parse(entry.refs)));return state()
+    }
+    const column=axis==='role'?'roleId':'actionId',where=`WHERE ${column}=?`
+    const files=transaction(()=>{
+      if(db.prepare(`SELECT 1 FROM jobs ${where} AND status IN ('queued','running') LIMIT 1`).get(id))
+        throw invalid('仍有排队或生成中的任务，请等任务结束后再删除。',409)
+      const pictures=db.prepare(`SELECT file FROM pictures ${where}`).all(id)
+      if(req.body?.pictureCount!==pictures.length)throw invalid('成图数量已变化，请核对后再次确认。',409)
+      const candidates=new Set(JSON.parse(entry.refs))
+      for(const {file} of pictures)candidates.add('/media/'+file)
+      for(const {input} of db.prepare(`SELECT input FROM jobs ${where}`).iterate(id))
+        for(const src of inputRefs(input))candidates.add(src)
+      db.prepare(`DELETE FROM pictures ${where}`).run(id)
+      db.prepare(`DELETE FROM jobs ${where}`).run(id)
+      db.prepare('DELETE FROM assets WHERE id=?').run(id)
+      return candidates
+    })
+    revision++;cleanMedia(files);return state()
   })
   app.post('/api/jobs',async(req,reply)=>{
     const {pairs,missingOnly}=req.body??{}
@@ -133,9 +216,22 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
       const role=asset.get(roleId),action=asset.get(actionId)
       if(role?.axis!=='role'||action?.axis!=='action')throw invalid('角色或动作不存在。')
       if(active.get(roleId,actionId) || (missingOnly && filled.get(roleId,actionId)))continue
-      // 入队时确定唯一生效的提示词；编辑动作或共用提示词不改变已提交的组合。
-      const content=requestContent({instruction,role:{refs:JSON.parse(role.refs)},action:{refs:JSON.parse(action.refs),prompt:action.prompt}})
-      enqueue.run(roleId,actionId,JSON.stringify({content}))
+      let style
+      if(pair.styleId!=null){
+        const row=typeof pair.styleId==='string' && asset.get(pair.styleId)
+        if(row?.axis!=='style')throw invalid('画风预设已不存在，请重新打开生成设置。',409)
+        style={id:row.id,name:row.name,prompt:row.prompt,refs:JSON.parse(row.refs)}
+      }
+      const sourceRole={prompt:role.prompt,refs:JSON.parse(role.refs)},sourceAction={prompt:action.prompt,refs:JSON.parse(action.refs)}
+      const template=pair.template===undefined?initialTemplate(instruction,sourceRole,sourceAction,style):pair.template
+      let compiled
+      try{compiled=compileTemplate(template,sourceRole,sourceAction,style)}catch(e){throw invalid(e.message)}
+      if(pair.template!==undefined){
+        const images=compiled.content.filter(p=>p.type==='input_image')
+        if(!Array.isArray(pair.images)||images.length!==pair.images.length||images.some((p,i)=>p.image_url!==pair.images[i])||style?.name!==pair.styleName)
+          throw invalid('参考素材已变化，请重新打开生成设置核对。',409)
+      }
+      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}})}))
     }})
     revision++;startWorker();reply.code(202);return state()
   })

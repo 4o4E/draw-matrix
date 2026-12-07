@@ -1,21 +1,23 @@
 import { useMemo, useState, useSyncExternalStore, type CSSProperties } from 'react'
 import { createRoot } from 'react-dom/client'
-import { ChevronDown, ChevronLeft, ChevronRight, Image as ImageIcon, ImagePlus, ListChecks, Pencil, Plus, RotateCcw, Text, Trash2 } from 'lucide-react'
+import { Archive, ChevronDown, ChevronLeft, ChevronRight, Image as ImageIcon, ImagePlus, ListChecks, Pencil, Plus, RotateCcw, Settings2, Text, Trash2, Upload } from 'lucide-react'
 import { Select } from 'radix-ui'
 import { Button } from '@/components/ui/button'
 import { ResultCopy } from './result-copy'
 import { ResultDownload } from './result-download'
 import { Login } from './login'
-import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
+import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { AssetForm } from './asset-form'
-import { axisName, pairKey, batchPairs, type Axis, type Asset, type Pair, type Picture } from './matrix'
+import { ExportRole, ImportActions } from './library-tools'
+import { axisName, pairKey, batchPairs, type Axis, type AssetKind, type Asset, type Pair, type Picture } from './matrix'
 import { useMatrix } from './use-matrix'
 import { ImageGallery, PictureViewer } from './picture-viewer'
-import { Navigation, PromptEditor, QueuePage } from './navigation'
+import { Navigation, PromptEditor, QueuePage, type Page } from './navigation'
+import { GenerationSettings, type GenerationInput } from './generation-settings'
 import './studio.css'
 
 type Plan = { kind:'plan'; title:string; pairs:Pair[]; missingOnly:boolean }
-type Overlay = { kind:'asset'; axis:Axis; asset?:Asset } | Plan | { kind:'prompt' } | { kind:'pictures'; pictures:Picture[]; cell:string; deleteOnly:boolean } | { kind:'references'; slides:{src:string;alt:string}[]; index:number }
+type Overlay = { kind:'asset'; axis:AssetKind; asset?:Asset } | Plan | { kind:'prompt'|'import' } | {kind:'export';role:Asset} | { kind:'pictures'; pictures:Picture[]; cell:string; deleteOnly:boolean } | { kind:'references'; slides:{src:string;alt:string}[]; index:number }
 
 const narrowScreen=window.matchMedia('(max-width:700px), (pointer:coarse) and (max-height:520px) and (max-width:1000px)')
 function subscribeScreen(change:()=>void) {
@@ -27,9 +29,11 @@ const isNarrow=()=>narrowScreen.matches
 function Studio() {
   const {state,request,error:loadError,reload}=useMatrix()
   const [busy,setBusy]=useState(false),[error,setError]=useState('')
-  const [queue,setQueue]=useState(false)
+  const [page,setPage]=useState<Page>('table')
   const paged=useSyncExternalStore(subscribeScreen,isNarrow)
   const [selectedRole,setSelectedRole]=useState('')
+  const [group,setGroup]=useState('')
+  const knownTags=useMemo(()=>[...new Set(state?.actions.flatMap(a=>a.tags??[]))].sort((a,b)=>a.localeCompare(b)),[state?.actions])
   const [batchHover,setBatchHover]=useState<{axis:Axis;id:string;missingOnly:boolean}|null>(null)
   const results=useMemo(()=>{
     const map=new Map<string,Picture[]>()
@@ -48,23 +52,34 @@ function Studio() {
   },[state])
   const [overlay,setOverlay] = useState<Overlay | null>(null)
   const close = () => setOverlay(null)
-  async function submit(pairs:Pair[],missingOnly:boolean) {
+  async function submit(pairs:({roleId:string;actionId:string}|GenerationInput)[],missingOnly:boolean) {
     setBusy(true);setError('')
     try {
-      await request('/api/jobs','POST',{pairs:pairs.map(({role,action})=>({roleId:role.id,actionId:action.id})),missingOnly})
+      await request('/api/jobs','POST',{pairs,missingOnly})
       close()
     } catch(e){setError(e instanceof Error?e.message:'提交失败')}
     finally {setBusy(false)}
   }
-  async function save(axis:Axis, asset:Asset) {
+  async function save(axis:AssetKind, asset:Asset) {
     await request(`/api/assets/${axis}/${asset.id}`,'PUT',asset)
     if(paged && axis==='role')setSelectedRole(asset.id)
     close()
   }
   if(!state)return <main className="network-state">{loadError || '正在读取图库…'}{loadError && <Button onClick={reload}>重新读取</Button>}</main>
-  const {roles,actions}=state
+  const {roles}=state
+  const selectedTag=group.startsWith('t:')?group.slice(2):''
+  const actions=!group ? state.actions : group==='untagged' ? state.actions.filter(a=>!a.tags?.length) : state.actions.filter(a=>a.tags?.includes(selectedTag))
   const roleIndex=paged ? Math.max(0,roles.findIndex(role=>role.id===selectedRole)) : 0
   const columns=paged ? roles.slice(roleIndex,roleIndex+1) : roles
+  function removalFor(axis:AssetKind,asset:Asset){
+    if(axis==='style')return {label:asset.name!,pictureCount:0,active:false,submit:async()=>{await request(`/api/assets/style/${asset.id}`,'DELETE');close()}}
+    const column=axis==='role'?'roleId':'actionId',pictureCount=state!.pictures.reduce((count,p)=>count+Number(p[column]===asset.id),0)
+    return {label:labels.get(asset.id)??asset.name??axisName[axis],pictureCount,active:state!.jobs.some(j=>j[column]===asset.id && (j.status==='running'||j.status==='queued')),submit:async()=>{
+      try{await request(`/api/assets/${axis}/${asset.id}`,'DELETE',{pictureCount})}
+      catch(e){await reload();throw e}
+      setOverlay(current=>current===overlay?null:current)
+    }}
+  }
   function axisHeader(axis:Axis, asset:Asset) {
     const isRole=axis==='role', other=isRole ? actions : roles
     const label=labels.get(asset.id)!
@@ -76,7 +91,9 @@ function Studio() {
       )}</div> : asset.refs.length ? <button className="action-ref" aria-label={`预览${label}参考图，共 ${asset.refs.length} 张`} onClick={()=>preview(0)}>
         <img src={asset.refs[0]} alt="" loading="lazy"/>
       </button> : <span className="action-ref" role="img" aria-label="仅提示词，无参考图"><Text/></span>}
-      <button className="asset-caption" aria-label={`编辑${axisName[axis]}：${label}`} title={asset.prompt || `编辑${axisName[axis]}`} onClick={()=>setOverlay({kind:'asset',axis,asset})}><span>{label}</span><Pencil aria-hidden="true"/></button>
+      <div className="asset-tools"><button className="asset-caption" aria-label={`编辑${axisName[axis]}：${label}`} title={asset.prompt || `编辑${axisName[axis]}`} onClick={()=>setOverlay({kind:'asset',axis,asset})}><span>{label}</span><Pencil aria-hidden="true"/></button>
+        {isRole && <Button size="icon-xs" variant="ghost" aria-label={`导出${label}成图`} title="导出角色成图 ZIP" onClick={()=>setOverlay({kind:'export',role:asset})}><Archive/></Button>}
+      </div>
     </>
     if(paged && !isRole)return <div className="axis">{heading}</div>
     const available=other.filter(o=>{const job=jobs.get(isRole?`${asset.id}:${o.id}`:`${o.id}:${asset.id}`);return !job || job.status==='failed'})
@@ -87,9 +104,9 @@ function Studio() {
         <Button {...hover(false)} variant="outline" size="sm" disabled={busy || !available.length} aria-label={`${label}：全部生成 ${available.length} 张`} title="每格追加一张" onClick={()=>{setBatchHover(null);setError('');setOverlay({kind:'plan',title:`${label} · 全部生成`,pairs:batchPairs(axis,asset,available),missingOnly:false})}}><RotateCcw data-icon="inline-start"/>全部 {available.length}</Button></div>
     </div>
   }
-  function add(axis:Axis) { return <button className="add-control" title={`添加${axisName[axis]}`} aria-label={`添加${axisName[axis]}`} onClick={()=>setOverlay({kind:'asset',axis})}><Plus/><span>添加{axisName[axis]}</span></button> }
-  return <div className="studio"><div className="studio-tools"><Navigation mobile={paged} queue={queue} active={state.jobs.filter(j=>j.status==='running'||j.status==='queued').length} onTable={()=>setQueue(false)} onQueue={()=>{setQueue(true);void reload()}} onPrompt={()=>setOverlay({kind:'prompt'})}/>
-    {paged && !queue && <nav className="role-switcher" aria-label="角色列切换">
+  function add(axis:AssetKind) { return <button className="add-control" title={`添加${axisName[axis]}`} aria-label={`添加${axisName[axis]}`} onClick={()=>setOverlay({kind:'asset',axis})}><Plus/><span>添加{axisName[axis]}</span></button> }
+  return <div className="studio"><div className="studio-tools"><Navigation mobile={paged} page={page} active={state.jobs.filter(j=>j.status==='running'||j.status==='queued').length} navigate={p=>{setPage(p);if(p==='queue')void reload()}} onPrompt={()=>setOverlay({kind:'prompt'})}/>
+    {paged && page==='table' && <nav className="role-switcher" aria-label="角色列切换">
       <Button size="icon" variant="ghost" aria-label="上一个角色" disabled={roleIndex===0} onClick={()=>setSelectedRole(roles[roleIndex-1].id)}><ChevronLeft/></Button>
       <Select.Root disabled={!roles.length} value={columns[0]?.id ?? ''} onValueChange={setSelectedRole}>
         <Select.Trigger className="role-picker" aria-label="选择角色列"><Select.Value placeholder="暂无角色"/><Select.Icon asChild><ChevronDown size={16}/></Select.Icon></Select.Trigger>
@@ -104,7 +121,7 @@ function Studio() {
     </nav>}
     </div><div className="workspace">
     {(loadError || (error && overlay?.kind!=='plan')) && <div className="network-state" role="alert">{loadError || error}<Button variant="ghost" size="sm" onClick={()=>{setError('');void reload()}}>关闭并刷新</Button></div>}
-    <main className="sheet" hidden={queue} aria-label="生成表格"><div className="viewport" tabIndex={0} aria-label={paged?'纵向滚动动作':'横向或纵向滚动矩阵'}>
+    <main className="sheet" hidden={page!=='table'} aria-label="生成表格"><div className="viewport" tabIndex={0} aria-label={paged?'纵向滚动动作':'横向或纵向滚动矩阵'}>
     <table aria-label="角色与动作交叉矩阵" style={{'--columns':columns.length} as CSSProperties}>
       <colgroup><col className="axis-col"/>{columns.map(role=><col key={role.id} className="cell-col"/>)}</colgroup>
       <thead><tr><th className="origin"><div className="corner"><span>角色形象</span><span>动作参考</span></div></th>{columns.map(role=><th key={role.id} scope="col">{axisHeader('role',role)}</th>)}</tr></thead>
@@ -114,7 +131,7 @@ function Studio() {
         const latest=pictures?.at(-1), count=pictures?.length ?? 0
         const label=`${cell} · 图 ${count}`
         const job=jobs.get(key), pending=job?.status==='queued'||job?.status==='running'
-        const generate=()=>void submit([pair],!latest)
+        const generate=()=>void submit([{roleId:role.id,actionId:action.id}],!latest)
         const highlighted=batchHover && !busy && !pending && (batchHover.axis==='role'?role.id:action.id)===batchHover.id && (!batchHover.missingOnly || !latest)
         return <td className="tilebox" data-highlighted={highlighted || undefined} key={key}>
           {latest ? <button className="thumbnail" aria-label={`查看：${label}，共 ${count} 张`} onClick={()=>setOverlay({kind:'pictures',pictures:pictures!,cell,deleteOnly:false})}>
@@ -122,21 +139,32 @@ function Studio() {
           </button> : <button className="thumbnail placeholder" disabled={busy||pending} aria-label={`生成首张：${cell}`} onClick={generate}><ImageIcon aria-hidden="true"/></button>}
           {count>1 && <span className="picture-count" aria-label={`共 ${count} 张`}>{count}</span>}
           {pending && <span className="cell-status" role="status" data-status={job.status}>{job.status==='running'?'生成中':'排队中'}</span>}
-          {job?.status==='failed' && <button className="cell-error" title={job.error??'查看失败原因'} onClick={()=>setQueue(true)}>生成失败 · 查看</button>}
+          {job?.status==='failed' && <button className="cell-error" title={job.error??'查看失败原因'} onClick={()=>setPage('queue')}>生成失败 · 查看</button>}
           <div className="cell-tools">
             <Button variant="ghost" size={latest?'icon-sm':'sm'} disabled={busy||pending} title={latest?'再生成一张':'生成首张'} aria-label={`生成：${cell}`} onClick={generate}>{latest?<RotateCcw/>:<><ImagePlus data-icon="inline-start"/>点击生成</>}</Button>
+            <Button variant="ghost" size="icon-sm" disabled={busy||pending} title="生成设置" aria-label={`生成设置：${cell}`} onClick={()=>{setError('');setOverlay({kind:'plan',title:'生成设置',pairs:[pair],missingOnly:!latest})}}><Settings2/></Button>
             {latest && <><ResultCopy key={latest.id} src={latest.src} label={label}/><ResultDownload src={latest.src} label={label}/><Button size="icon-sm" variant="ghost" title="删除图片" aria-label={`删除：${label}`} onClick={()=>setOverlay({kind:'pictures',pictures:pictures!,cell,deleteOnly:true})}><Trash2/></Button></>}
           </div></td>
       })}</tr>)}</tbody></table></div>
-      {!paged && <aside className="add-column">{add('role')}</aside>}<footer className="add-row">{add('action')}</footer>{!paged && <div className="rail-end" aria-hidden="true"/>}</main>
-    {queue && <QueuePage state={state} labels={labels}/>}</div>
+      {!paged && <aside className="add-column">{add('role')}</aside>}<footer className="add-row">
+        <select aria-label="参考图分组" value={group} onChange={e=>{setGroup(e.target.value);setBatchHover(null)}}><option value="">全部</option><option value="untagged">未打标签</option>
+          {selectedTag && !knownTags.includes(selectedTag) && <option value={group}>{selectedTag}</option>}{knownTags.map(tag=><option key={tag} value={'t:'+tag}>{tag}</option>)}
+        </select>{add('action')}<button className="add-control" onClick={()=>setOverlay({kind:'import'})}><Upload/><span>批量导入</span></button>
+      </footer>{!paged && <div className="rail-end" aria-hidden="true"/>}</main>
+    {page==='styles' && <main className="styles-page"><header><h1>画风预设</h1>{add('style')}</header>
+      {!state.styles.length && <p className="queue-empty">还没有画风预设</p>}<div className="style-library">{state.styles.map(s=><article key={s.id}>
+        <div className="style-images">{s.refs.map((src,i)=><button key={i} aria-label={`预览${s.name}画风图${i+1}`} onClick={()=>setOverlay({kind:'references',slides:s.refs.map((src,j)=>({src,alt:`${s.name} · 画风图${j+1}`})),index:i})}><img src={src} alt="" loading="lazy"/></button>)}</div>
+        <Button variant="ghost" aria-label={`编辑画风：${s.name}`} onClick={()=>setOverlay({kind:'asset',axis:'style',asset:s})}>{s.name}<Pencil/></Button>{s.prompt && <p>{s.prompt}</p>}
+      </article>)}</div></main>}
+    {page==='queue' && <QueuePage state={state} labels={labels}/>}</div>
     {overlay?.kind==='pictures' ? <PictureViewer pictures={overlay.pictures} cell={overlay.cell} deleteOnly={overlay.deleteOnly} remove={id=>request(`/api/pictures/${id}`,'DELETE')} close={close}/>
       : overlay?.kind==='references' ? <ImageGallery slides={overlay.slides} index={overlay.index} close={close}/>
-      : overlay && <Dialog open onOpenChange={open=>{if(!open)close()}}><DialogContent className="max-h-[90dvh] overflow-auto">
-      {overlay.kind==='asset' && <AssetForm axis={overlay.axis} asset={overlay.asset} instruction={state.instruction} save={asset=>save(overlay.axis,asset)} close={close}/>}
+      : overlay?.kind==='import' ? <ImportActions known={knownTags} initialTag={selectedTag} reload={reload} close={close}/>
+      : overlay?.kind==='export' ? <ExportRole role={overlay.role} label={labels.get(overlay.role.id)!} actions={actions} results={results} group={group} close={close}/>
+      : overlay && <Dialog open onOpenChange={open=>{if(!open && !busy)close()}}><DialogContent className={overlay.kind==='plan'?'generation-settings':'max-h-[90dvh] overflow-auto'}>
+      {overlay.kind==='asset' && <AssetForm axis={overlay.axis} asset={overlay.asset} knownTags={knownTags} initialTag={selectedTag} instruction={state.instruction} save={asset=>save(overlay.axis,asset)} removal={overlay.asset && removalFor(overlay.axis,overlay.asset)} close={close}/>}
       {overlay.kind==='prompt' && <PromptEditor value={state.instruction} preset={state.defaultPrompt} save={instruction=>request('/api/prompt','PUT',{instruction})} close={close}/>}
-      {overlay.kind==='plan' && <><DialogHeader><DialogTitle>{overlay.title}</DialogTitle><DialogDescription>将提交 {overlay.pairs.length} 张，调用 New API 并按实际生成计费。</DialogDescription></DialogHeader>
-        <ol className="plan">{overlay.pairs.map(p=><li key={pairKey(p)}><span>{labels.get(p.role.id)} · {labels.get(p.action.id)}</span><small>{results.has(pairKey(p)) ? '追加一张' : '首次生成'}</small></li>)}</ol>{error && <p role="alert" className="job-error">{error}</p>}<DialogFooter><Button variant="outline" onClick={close}>取消</Button><Button disabled={busy} onClick={()=>void submit(overlay.pairs,overlay.missingOnly)}>确认生成 {overlay.pairs.length} 张</Button></DialogFooter></>}
+      {overlay.kind==='plan' && <GenerationSettings pairs={overlay.pairs} title={overlay.title} styles={state.styles} instruction={state.instruction} labels={labels} busy={busy} error={error} submit={inputs=>void submit(inputs,overlay.missingOnly)} close={close}/>}
     </DialogContent></Dialog>}</div>
 }
 

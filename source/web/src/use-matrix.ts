@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import type { Asset, Picture } from './matrix'
 
 export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'failed'|'done'; error:string|null }
-export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string }
+export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; styles:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string }
 
 export function useMatrix() {
   const [state,setState]=useState<Matrix|null>(null), [error,setError]=useState('')

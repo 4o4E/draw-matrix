@@ -52,6 +52,7 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 .action-ref img {width:100%;height:100%;min-height:0;object-fit:contain}button.action-ref {cursor:zoom-in}
 .asset-caption {display:flex;align-items:center;gap:4px;max-width:100%;height:20px;font-size:13px;font-weight:550}
 .asset-caption span {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}.asset-caption svg {width:12px;height:12px;flex:none;color:var(--muted)}.asset-caption:hover span {text-decoration:underline}
+.asset-tools {display:flex;align-items:center;justify-content:center;gap:3px;min-width:0;max-width:100%}
 .role-refs {width:100%;height:var(--axis-photo);display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:100%;gap:4px;overflow-y:auto}
 .role-refs:has(>:only-child) {grid-template-columns:minmax(0,1fr)}
 .role-refs:has(>:nth-child(3)) {grid-auto-rows:calc((100% - 4px)/2)}
@@ -59,6 +60,9 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 .axis-actions,.form-thumbs {display:flex;align-items:center;gap:5px}.axis-actions button {font-variant-numeric:tabular-nums;padding-inline:7px}
 .add-column,.add-row,.rail-end {background:var(--background)} .add-column {border-left:1px solid var(--line);display:flex;align-items:flex-start;justify-content:center;padding:8px 2px}
 .add-row,.rail-end {border-top:1px solid var(--line)} .add-row {display:flex;align-items:center;padding-left:8px}.rail-end {border-left:1px solid var(--line)}
+.add-row {min-width:0;gap:4px;padding-right:6px}.add-row select,.tag-fields select {height:34px;min-width:0;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--foreground);font-size:13px;padding-inline:5px}
+.add-row select {max-width:min(38%,220px);text-overflow:ellipsis}.tag-fields {display:flex;align-items:center;gap:6px}.tag-fields select {max-width:35%}
+.import-errors {color:var(--danger);font-size:13px;max-height:30dvh;overflow:auto;overflow-wrap:anywhere}
 .add-control {color:var(--primary);display:flex;align-items:center;justify-content:center;gap:5px;border-radius:5px;padding:6px;font-size:12px;white-space:nowrap}
 .add-column .add-control {flex-direction:column}.add-control:hover {background:var(--accent)}.add-control svg {width:17px;height:17px}
 .tilebox {position:relative;padding:9px 6px;vertical-align:middle}
@@ -127,3 +131,23 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 @media(max-width:360px) {.role-switcher .add-control span {display:none}}
 @media(max-height:520px) {.studio {--axis-photo:56px}.axis {padding-block:4px;gap:2px}.origin {height:calc(var(--axis-photo) + 58px)}}
 .network-state { padding:12px 16px; display:flex; align-items:center; gap:12px; } .job-error { display:block; color:var(--color-destructive); font-size:12px; }
+
+.styles-page {overflow:auto;padding:clamp(16px,3vw,40px);height:100%;background:var(--card)}
+.styles-page header {display:flex;align-items:center;gap:16px;margin-bottom:16px}.styles-page h1 {font-size:21px;font-weight:650}
+.style-library {display:grid;grid-template-columns:repeat(auto-fill,minmax(min(230px,100%),1fr));gap:12px}.style-library article {min-width:0;padding:12px;border:1px solid var(--line);border-radius:8px}.style-library article>p {font-size:13px;color:var(--muted);white-space:pre-wrap;overflow-wrap:anywhere}
+.style-images,.reference-tiles {display:flex;flex-wrap:wrap;gap:6px}.style-images button {width:72px;height:72px}.style-images img,.reference-tiles img {width:100%;height:100%;object-fit:contain}
+.generation-settings {width:min(940px,calc(100vw - 24px));max-width:none;max-height:92dvh;overflow:auto}
+.generation-options {display:flex;flex-wrap:wrap;gap:10px}.generation-options label {min-width:0;display:grid;gap:3px;flex:1;font-size:13px}
+.generation-options select {max-width:100%;border:1px solid var(--line);border-radius:6px;background:var(--card);padding:6px}
+.composer-layout {display:grid;grid-template-columns:minmax(0,1.6fr) minmax(0,1fr);gap:16px;align-items:start}.template-column,.composer-references,.request-record {display:grid;gap:10px;min-width:0}
+.template-column label,.composer-layout h3,.request-record h3,.history-pane h2 {font-size:14px;font-weight:650}.template-column textarea {min-height:180px;resize:vertical}
+.composer-references {border-inline-start:1px solid var(--line);padding-inline-start:12px}.reference-group {min-width:0;font-size:13px}.reference-group>p,.request-record pre {white-space:pre-wrap;overflow-wrap:anywhere}.prompt-source {display:flex;gap:5px;align-items:center;color:var(--muted)}.reference-tiles {margin-top:4px}.reference-tiles button {display:grid;justify-items:center;padding:3px;width:65px;border-radius:5px;background:var(--secondary);font-size:12px}.reference-tiles img {height:54px}
+.context-input figcaption {font-size:12px;color:var(--muted);text-align:center}.request-record summary {cursor:pointer;font-size:13px}.request-record pre {font:inherit;font-size:13px}.request-record .record-style {font-weight:600}
+.with-history {--history-width:clamp(248px,27vw,384px);background:var(--card)}.with-history .yarl__container {right:var(--history-width)}
+.history-pane {position:fixed;inset:0 0 0 auto;width:var(--history-width);z-index:3;display:flex;flex-direction:column;gap:12px;padding:16px;background:var(--card);color:var(--foreground);user-select:text;touch-action:pan-y;text-align:start}
+.history-scroll {overflow:auto;min-height:0;overscroll-behavior:contain;scrollbar-gutter:stable;font-size:14px}.history-pane .history-toggle {display:none}
+@media(max-width:700px), (pointer:coarse) and (max-height:520px) and (max-width:1000px){
+  .composer-layout {grid-template-columns:minmax(0,1fr)}.composer-references {border:0;border-top:1px solid var(--line);padding:8px 0 0}.generation-settings {padding:16px}.template-column textarea {min-height:110px}
+  .with-history .yarl__container {right:0}.history-pane {inset:8px 8px auto auto;width:auto;max-width:calc(100vw - 16px);max-height:65dvh;padding:0;border-radius:6px;gap:0}.history-pane h2 {display:none}.history-pane .history-toggle {display:inline-flex;align-self:flex-end}
+  .history-pane:not([data-expanded=true]) .history-scroll {display:none}.history-pane[data-expanded=true] {width:min(360px,calc(100vw - 16px));padding:8px;gap:8px}
+}

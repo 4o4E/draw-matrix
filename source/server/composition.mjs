@@ -1,0 +1,25 @@
+// 浏览器预览和服务端提交共用：只有编号图片是占位符，其他提示词始终是可编辑的文字。
+const keys=['角色图','动作图','画风图']
+const token=(group,i)=>`{{${group}${i+1}}}`
+const tags=(asset,group)=>asset.refs.map((_,i)=>token(group,i)).join('')
+export function initialTemplate(instruction,role,action,style){
+  if(style && /\{\{(?:角色图|动作图|画风图)\d+\}\}/u.test(style.prompt))return style.prompt
+  let value=(action.prompt||instruction)+'\n'+(role.prompt?role.prompt+'\n':'')+(action.refs.length?'':'本格未提供参考图，请依据动作文字绘制。\n')+'以下是角色图：'+tags(role,keys[0])
+  if(action.refs.length)value+='以下是参考图：'+tags(action,keys[1])
+  if(style)value+='\n画风与笔触以画风参考为准。'+(style.prompt?'\n'+style.prompt:'')+(style.refs.length?'\n以下是画风图：'+tags(style,keys[2]):'')
+  return value
+}
+export function compileTemplate(template,role,action,style){
+  if(typeof template!=='string'||!template.trim())throw Error('生成模板不能为空。')
+  const assets=[role,action,style],content=[],imageLabels=[]
+  let cursor=0
+  function text(end){const value=template.slice(cursor,end);if(value.trim())content.push({type:'input_text',text:value})}
+  for(const m of template.matchAll(/\{\{([^{}]*?)\}\}/gu)){
+    text(m.index)
+    const part=/^(角色图|动作图|画风图)([1-9]\d*)$/u.exec(m[1]);if(!part)throw Error(`无效的图片占位符：${m[0]}`)
+    const src=assets[keys.indexOf(part[1])]?.refs[Number(part[2])-1];if(!src)throw Error(`找不到${m[1]}，请更改图片编号或移除占位符。`)
+    content.push({type:'input_image',image_url:src});imageLabels.push(m[1]);cursor=m.index+m[0].length
+  }
+  text(template.length)
+  return {content,imageLabels}
+}

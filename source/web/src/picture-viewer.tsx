@@ -7,8 +7,9 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { ResultCopy } from './result-copy'
 import { ResultDownload } from './result-download'
 import type { Picture } from './matrix'
+import { RequestContext } from './request-context'
 
-type GallerySlide = { src:string; alt:string }
+type GallerySlide = { src:string; alt:string; jobId?:number|null }
 type Actions = { slides:GallerySlide[]; requestDelete?: (index:number) => void }
 
 function ViewerActions({ slides, requestDelete }: Actions) {
@@ -38,9 +39,19 @@ function ViewerActions({ slides, requestDelete }: Actions) {
   </div>
 }
 
+function HistoryPane({slides}:{slides:GallerySlide[]}){
+  const {currentIndex}=useLightboxState(),[expanded,setExpanded]=useState(false)
+  const id=slides[currentIndex].jobId
+  return <aside className="history-pane" aria-label="生成上下文" data-expanded={expanded} onPointerDown={e=>e.stopPropagation()} onWheel={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation()}}>
+    <h2>生成上下文</h2><Button className="history-toggle" variant="outline" size="sm" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>{expanded?'收起上下文':'生成上下文'}</Button>
+    <div className="history-scroll">{id!=null?<RequestContext key={id} jobId={id}/>:<p>这张旧图没有可核对的生成记录。</p>}</div>
+  </aside>
+}
+
 export function ImageGallery({slides,index,requestDelete,close}:Actions & {index:number;close:()=>void}) {
   const tap=useRef<{x:number;y:number}|null>(null)
-  return <Lightbox open className="picture-viewer" close={close} index={index} slides={slides}
+  const history=slides[0]?.jobId!==undefined
+  return <Lightbox open className={`picture-viewer${history?' with-history':''}`} close={close} index={index} slides={slides}
     controller={{ aria:true, preventDefaultWheelY:true }}
     carousel={{imageProps:{
       onPointerDown:e=>{tap.current=e.isPrimary && e.button===0?{x:e.clientX,y:e.clientY}:null},
@@ -49,7 +60,7 @@ export function ImageGallery({slides,index,requestDelete,close}:Actions & {index
     }}}
     on={{click:()=>{if(tap.current){tap.current=null;close()}}}}
     labels={{ Previous:'上一张', Next:'下一张', Close:'关闭预览' }}
-    render={{ buttonPrev:()=>null, buttonNext:()=>null }}
+    render={{ buttonPrev:()=>null, buttonNext:()=>null,controls:history?()=> <HistoryPane slides={slides}/>:undefined }}
     toolbar={{buttons:[<ViewerActions key="actions" slides={slides} requestDelete={requestDelete}/>]}}/>
 }
 
@@ -60,7 +71,7 @@ export function PictureViewer({ pictures:initial, cell, deleteOnly, remove, clos
   // 结果按生成先后追加。刚打开看最新；从删除确认返回时看原图或邻图。
   const [index, setIndex] = useState(pictures.length - 1)
   const [confirming, setConfirming] = useState(deleteOnly)
-  const slides = useMemo(()=>pictures.map(({src}, i)=>({src, alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
+  const slides = useMemo(()=>pictures.map(({src,jobId}, i)=>({src,jobId,alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
   if (!confirming) return <ImageGallery slides={slides} index={index} close={close} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>
 
   const picture = pictures[index]

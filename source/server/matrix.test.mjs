@@ -180,3 +180,117 @@ test('角色与动作可不命名、改名和清空；清除动作覆盖后使�
   assert.equal((await f.call('PUT',`/api/assets/role/${r}`,{name:'只有名',refs:[]})).statusCode,400)
   assert.equal((await f.call('PUT',`/api/assets/action/${a}`,{name:'只有名',prompt:'  ',refs:[]})).statusCode,400)
 })
+
+test('批量导入独立动作，标签去重、持久化、不触发生图；动图即使改名也不能入库',async t=>{
+  const f=await fixture(t),upload=(id,bytes,query='')=>f.call('PUT',`/api/import/actions/${id}${query}`,bytes,{'content-type':'application/octet-stream'})
+  const bytes=Buffer.from(png,'base64'),a=randomUUID(),b=randomUUID(),tags='?tag=one&tag=two&tag=one'
+  assert.equal((await upload(a,bytes,tags)).statusCode,204)
+  assert.equal((await upload(b,bytes,tags)).statusCode,204)
+  assert.equal((await upload(a,bytes,tags)).statusCode,409)
+  const animation=Buffer.alloc(20);animation.writeUInt32BE(8);animation.write('acTL',4)
+  const apng=Buffer.concat([bytes.subarray(0,33),animation,bytes.subarray(33)])
+  const webp=Buffer.from('524946461600000057454250565038580a00000002000000000000000000','hex')
+  for(const bad of [Buffer.from('GIF89a'),apng,webp]){
+    assert.equal((await upload(randomUUID(),bad)).statusCode,400)
+    assert.equal((await f.call('PUT',`/api/assets/action/${randomUUID()}`,{refs:['data:image/png;base64,'+bad.toString('base64')]})).statusCode,400)
+  }
+  await f.restart();const state=await f.get()
+  assert.deepEqual(state.actions.map(x=>[x.id,x.name,x.tags]),[[a,undefined,['one','two']],[b,undefined,['one','two']]])
+  assert.deepEqual(state.jobs,[]);assert.notEqual(state.actions[0].refs[0],state.actions[1].refs[0])
+  const update={refs:state.actions[0].refs,name:'编辑'}
+  assert.deepEqual((await f.put('action',a,update)).actions[0].tags,['one','two'])
+  assert.deepEqual((await f.put('action',a,{...update,tags:[]})).actions[0].tags,[])
+})
+
+test('角色 ZIP 受会话与分组约束，导出无成图的角色不创建任务',async t=>{
+  const f=await fixture(t);f.token()
+  const r=randomUUID(),a=randomUUID(),empty=randomUUID()
+  for(const id of [r,empty])await f.put('role',id,{refs:[ref]})
+  await f.put('action',a,{refs:[ref],tags:['a']});await f.post([{roleId:r,actionId:a}]);await f.idle()
+  const url=`/api/roles/${r}/export.zip`
+  assert.equal((await f.call('GET',url,undefined,{cookie:''})).statusCode,401)
+  assert.equal((await f.call('GET',url+'?untagged=1')).statusCode,400)
+  assert.equal((await f.call('GET',url+'?tag=b')).statusCode,400)
+  assert.equal((await f.call('GET',`/api/roles/${empty}/export.zip`)).statusCode,400)
+  const zip=await f.call('GET',url+'?tag=a')
+  assert.equal(zip.statusCode,200);assert.match(zip.headers['content-type'],/application\/zip/);assert.match(zip.headers['content-disposition'],/attachment/);assert.equal(f.calls.length,1)
+})
+
+test('删除角色或动作覆盖整个行列并核对数量，不破坏其他成图和快照引用',async t=>{
+  const f=await fixture(t);f.token()
+  const [r,s,a,b]=Array.from({length:4},()=>randomUUID())
+  const old=(await f.put('role',r,{refs:[ref]})).roles[0].refs[0]
+  await f.put('role',s,{refs:[ref]});const actionRef=(await f.put('action',a,{refs:[ref],tags:['表情']})).actions[0].refs[0]
+  await f.put('action',b,{refs:[],prompt:'转身'})
+  const remove=(axis,id,pictureCount)=>f.call('DELETE',`/api/assets/${axis}/${id}`,{pictureCount})
+  const pair=(roleId,actionId)=>({roleId,actionId})
+  await f.post([pair(r,a),pair(r,b),pair(s,a),pair(s,b)]);await f.idle()
+  await f.post([pair(r,a)]);const before=await f.idle()
+  const current=(await f.put('role',r,{refs:[ref]})).roles[0].refs[0]
+  assert.equal((await remove('role',a,3)).statusCode,404)
+  assert.equal((await remove('action',a,2)).statusCode,409)
+  assert.deepEqual((await f.get()).pictures,before.pictures)
+  const result=await remove('action',a,3);assert.equal(result.statusCode,200,result.body)
+  let state=result.json();assert.deepEqual(state.actions.map(x=>x.id),[b]);assert.deepEqual(state.pictures,before.pictures.filter(p=>p.actionId===b))
+  for(const p of before.pictures)assert.equal((await f.call('GET',p.src)).statusCode,p.actionId===a?404:200)
+  for(const j of before.recent)assert.equal((await f.call('GET',`/api/jobs/${j.id}/context`)).statusCode,j.actionId===a?404:200)
+  assert.equal((await f.call('GET',actionRef)).statusCode,404);assert.equal((await f.call('GET',old)).statusCode,200)
+  assert.equal((await remove('role',r,1)).statusCode,200);await f.restart();state=await f.get()
+  assert.deepEqual(state.roles.map(x=>x.id),[s]);assert.deepEqual(state.recent.map(j=>[j.roleId,j.actionId]),[[s,b]])
+  assert.deepEqual(state.pictures,before.pictures.filter(p=>p.roleId===s&&p.actionId===b))
+  for(const src of [current,old])assert.equal((await f.call('GET',src)).statusCode,404)
+  assert.equal((await remove('action',a,0)).statusCode,404)
+})
+
+test('生成中及排队的素材不可删除；任务结束后即可删除',async t=>{
+  const f=await fixture(t);f.token(1);await f.restart()
+  const [r,a,b]=Array.from({length:3},()=>randomUUID());await f.put('role',r,{refs:[ref]})
+  for(const id of [a,b])await f.put('action',id,{refs:[],prompt:'动作'})
+  const gate=Promise.withResolvers();f.respond(async()=>{await gate.promise;return success()})
+  const remove=(axis,id,count)=>f.call('DELETE',`/api/assets/${axis}/${id}`,{pictureCount:count})
+  try{
+    const jobs=(await f.post([a,b].map(actionId=>({roleId:r,actionId})))).json().jobs
+    assert.deepEqual(jobs.map(j=>j.status),['running','queued'])
+    for(const [axis,id] of [['action',a],['action',b],['role',r]])assert.equal((await remove(axis,id,0)).statusCode,409)
+  }finally{gate.resolve()}
+  await f.idle();const result=await remove('role',r,2);assert.equal(result.statusCode,200)
+  assert.equal(result.json().actions.length,2);assert.deepEqual(result.json().pictures,[])
+  assert.equal((await remove('action',a,0)).statusCode,200)
+})
+
+test('画风模板按图号展开，预览引用过期或批内越界不提交；每张成图绑定自己的快照',async t=>{
+  const f=await fixture(t);f.token(1);await f.restart()
+  const [r,a,b,s]=Array.from({length:4},()=>randomUUID())
+  const role=(await f.put('role',r,{refs:[ref,ref],prompt:'卷发'})).roles[0]
+  const action=(await f.put('action',a,{refs:[ref],prompt:'转身'})).actions[0]
+  await f.put('action',b,{refs:[],prompt:'低头'})
+  const style=(await f.put('style',s,{name:'水彩',refs:[ref,ref],prompt:'淡彩'})).styles[0]
+  const template='  透明罩染\n{{画风图2}}跟随{{角色图2}}\n位置{{动作图1}}再看{{画风图2}}。  '
+  const images=[style.refs[1],role.refs[1],action.refs[0],style.refs[1]],p={roleId:r,actionId:a,styleId:s,styleName:'水彩',template,images}
+  assert.equal((await f.post([p,{...p,actionId:b}])).statusCode,400)
+  assert.equal((await f.post([{...p,images:images.toReversed()}])).statusCode,409)
+  assert.deepEqual((await f.get()).jobs,[]);assert.equal(f.calls.length,0)
+  const gate=Promise.withResolvers();f.respond(async()=>{await gate.promise;return success()})
+  try{
+    const response=await f.post([p,{roleId:r,actionId:b,styleId:s}]);assert.equal(response.statusCode,202,response.body)
+    await f.put('style',s,{name:'另名',refs:[ref],prompt:'不同模板'})
+    assert.equal((await f.call('DELETE',`/api/assets/style/${s}`)).statusCode,200)
+  }finally{gate.resolve()}
+  const state=await f.idle(),pic=state.pictures.find(p=>p.actionId===a),ctx=async pic=>(await f.call('GET',`/api/jobs/${pic.jobId}/context`)).json()
+  const snapshot=await ctx(pic);assert.equal(snapshot.template,template);assert.deepEqual(snapshot.style,{id:s,name:'水彩'})
+  assert.deepEqual(snapshot.imageLabels,['画风图2','角色图2','动作图1','画风图2']);assert.deepEqual(snapshot.content.map(p=>p.text??p.image_url),['  透明罩染\n',images[0],'跟随',images[1],'\n位置',images[2],'再看',images[3],'。  '])
+  assert.equal((await f.call('GET',style.refs[1])).statusCode,200)
+  assert.deepEqual(f.calls[0].input[0].content,snapshot.content.map(p=>p.type==='input_image'?{type:p.type,image_url:ref}:p))
+  const batch=await ctx(state.pictures.find(p=>p.actionId===b));assert.match(batch.template,/低头/);assert.match(batch.template,/卷发/);assert.match(batch.template,/淡彩/);assert.deepEqual(batch.style,snapshot.style)
+  await f.post([{roleId:r,actionId:a}]);const newest=(await f.idle()).pictures.at(-1)
+  assert.notEqual(newest.jobId,pic.jobId);assert.equal((await ctx(newest)).style,undefined)
+  await f.restart();assert.deepEqual(await ctx(pic),snapshot);assert.deepEqual((await f.get()).styles,[])
+})
+
+test('升级前图片保持无任务关联，新生成的图片单独可追溯',async t=>{
+  const f=await fixture(t);f.token()
+  const r=randomUUID(),a=randomUUID(),id=randomUUID();await f.put('role',r,{refs:[ref]});await f.put('action',a,{prompt:'无参考图',refs:[]})
+  await f.restart(()=>{const db=new DatabaseSync(join(f.directory,'matrix.sqlite'));db.exec('DROP INDEX picture_job;ALTER TABLE pictures DROP COLUMN jobId');db.prepare('INSERT INTO pictures(id,roleId,actionId,file) VALUES(?,?,?,?)').run(id,r,a,'legacy.png');db.close()})
+  await f.post([{roleId:r,actionId:a}]);const state=await f.idle()
+  assert.deepEqual(state.pictures.map(p=>p.jobId),[null,state.recent[0].id])
+})
