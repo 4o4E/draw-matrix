@@ -10,6 +10,8 @@ services:
       - NEWAPI_IMAGE_MODEL
       - NEWAPI_IMAGE_TOOL_MODEL
       - NEWAPI_MAX_CONCURRENCY
+      - NEWAPI_INPUT_MAX_WIDTH
+      - NEWAPI_INPUT_MAX_HEIGHT
     ports:
       - "127.0.0.1:4198:4198"
     volumes:

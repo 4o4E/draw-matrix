@@ -13,8 +13,9 @@ function Reference({title,asset,prompt,insert}:{title:string;asset:Asset;prompt:
   return <section className="reference-group"><h3>{title}</h3>{prompt && <><div className="prompt-source"><span>{title}提示词</span><Button type="button" size="icon-xs" variant="ghost" aria-label={`复制${title}提示词`} onClick={async()=>{try{await navigator.clipboard.writeText(prompt);setMessage('已复制')}catch{setMessage('请选中文字复制')}}}><Copy/></Button><small role="status">{message}</small></div><p className="select-text">{prompt}</p></>}
     <div className="reference-tiles">{asset.refs.map((src,i)=>{const label=`${title}图${i+1}`;return <button key={i} type="button" aria-label={`插入${label}`} title={`插入 {{${label}}}`} onClick={()=>insert(`{{${label}}}`)}><img src={src} alt=""/><span>{label}</span></button>})}</div></section>
 }
-export function GenerationSettings({pairs,title,styles,instruction,labels,busy,error,submit,close}:{pairs:Pair[];title:string;styles:Asset[];instruction:string;labels:ReadonlyMap<string,string>;busy:boolean;error:string;submit:(inputs:GenerationInput[])=>void;close:()=>void}){
-  const [index,setIndex]=useState(0),[style,setStyle]=useState<Asset>(),[drafts,setDrafts]=useState<Record<number,string>>({}),[problem,setProblem]=useState('')
+export type RetrySeed={id:number;template?:string;styleId?:string}
+export function GenerationSettings({pairs,title,styles,instruction,labels,busy,error,submit,close,seed}:{pairs:Pair[];title:string;styles:Asset[];instruction:string;labels:ReadonlyMap<string,string>;busy:boolean;error:string;submit:(inputs:GenerationInput[])=>void;close:()=>void;seed?:RetrySeed}){
+  const [index,setIndex]=useState(0),[style,setStyle]=useState<Asset|undefined>(()=>styles.find(s=>s.id===seed?.styleId)),[drafts,setDrafts]=useState<Partial<Record<number,string>>>(()=>seed?.template!==undefined?{0:seed.template}:{}),[problem,setProblem]=useState('')
   const editor=useRef<HTMLTextAreaElement>(null),caret=useRef<number|null>(null)
   const {role,action}=pairs[index],titleOf=(p:Pair)=>`${labels.get(p.role.id)} · ${labels.get(p.action.id)}`
   const valueFor=(i:number)=>drafts[i]??initialTemplate(instruction,pairs[i].role,pairs[i].action,style)

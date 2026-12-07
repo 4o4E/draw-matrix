@@ -31,7 +31,7 @@ async function fixture(t) {
   const get=async()=>(await call('GET','/api/state')).json()
   const idle=async()=>{const until=Date.now()+3000;do{const s=await get();if(!s.jobs.some(j=>j.status!=='failed'))return s;await new Promise(r=>setTimeout(r,5))}while(Date.now()<until);throw Error('queue did not settle')}
   const put=async(axis,id,data)=>{const r=await call('PUT',`/api/assets/${axis}/${id}`,data);assert.equal(r.statusCode,200,r.body);return r.json()}
-  return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},respond:fn=>{dispatch=fn},restart:async(prep)=>{await instance.app.close();prep?.();await start()},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
+  return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},bounds:(width,height)=>Object.assign(env,{NEWAPI_INPUT_MAX_WIDTH:width,NEWAPI_INPUT_MAX_HEIGHT:height}),respond:fn=>{dispatch=fn},restart:async(prep)=>{await instance.app.close();prep?.();await start()},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
 }
 
 test('共享登录覆盖首页、接口和原图；反向代理同源登录，退出立即撤销会话',async t=>{
@@ -293,4 +293,88 @@ test('升级前图片保持无任务关联，新生成的图片单独可追溯',
   await f.restart(()=>{const db=new DatabaseSync(join(f.directory,'matrix.sqlite'));db.exec('DROP INDEX picture_job;ALTER TABLE pictures DROP COLUMN jobId');db.prepare('INSERT INTO pictures(id,roleId,actionId,file) VALUES(?,?,?,?)').run(id,r,a,'legacy.png');db.close()})
   await f.post([{roleId:r,actionId:a}]);const state=await f.idle()
   assert.deepEqual(state.pictures.map(p=>p.jobId),[null,state.recent[0].id])
+})
+
+test('上游错误保留图块限制、请求号和 SSE 失败信息，过滤凭据、输入及超长响应',async t=>{
+  const f=await fixture(t);f.token();const r=randomUUID(),a=randomUUID(),pair={roleId:r,actionId:a}
+  await f.put('role',r,{refs:[ref]});await f.put('action',a,{refs:[],prompt:'不应写入日志的原文'})
+  const message='The image you provided requires 33592 patches after processing, exceeding the limit of 30000. token=secret2 unit-test-only Bearer private-token 不应写入日志的原文 '+ref
+  for(const [response,required] of [
+    [()=>Response.json({error:{code:'image_limit',param:'input',message}},{status:400,headers:{'x-oneapi-request-id':'req-limits'}}),[/HTTP 400/,/33592.*30000/,/image_limit/,/缩小.*像素/,/req-limits/]],
+    [()=>sse({type:'response.failed',response:{error:{code:'invalid_input',message:'invalid dimensions'}}}),[/response.failed/,/invalid dimensions/,/invalid_input/]],
+    [()=>Response.json({status:'incomplete',incomplete_details:{reason:'max_output_tokens'}}),[/未完成/,/max_output_tokens/]],
+    [()=>new Response('secret2'.repeat(5000),{status:400,headers:{'x-request-id':'req-large'}}),[/HTTP 400/,/req-large/]],
+    [()=>new Response('<html>private-token</html>',{status:502,headers:{'Content-Type':'text/html'}}),[/HTTP 502/]]
+  ]){
+    f.respond(response);await f.post([pair]);const s=await f.idle(),reason=s.jobs[0].error
+    for(const pattern of required)assert.match(reason,pattern)
+    assert.doesNotMatch(reason,/secret2|unit-test-only|private-token|不应写入日志|data:image|iVBOR|<html>/)
+    assert.ok(reason.length<1000);assert.deepEqual(s.pictures,[])
+  }
+})
+
+test('手动重试保存失败记录，按原请求复用已删除画风的快照，拒绝重复提交，允许调整后产生新结果',async t=>{
+  const f=await fixture(t);f.token();const [r,a,s]=Array.from({length:3},()=>randomUUID())
+  await f.put('role',r,{refs:[ref]});await f.put('action',a,{refs:[],prompt:'原动作'});await f.put('style',s,{name:'旧画风',refs:[ref],prompt:'旧笔触'})
+  f.respond(()=>Response.json({error:{message:'dimension limit'}},{status:400}));await f.post([{roleId:r,actionId:a,styleId:s}]);const first=(await f.idle()).jobs[0]
+  await f.put('action',a,{refs:[],prompt:'新动作'});await f.call('DELETE',`/api/assets/style/${s}`);await f.restart()
+  const retry=id=>f.call('POST',`/api/jobs/${id}/retry`),gate=Promise.withResolvers()
+  f.respond(async()=>{await gate.promise;return new Response('',{status:429})})
+  try{
+    assert.equal((await f.call('POST',`/api/jobs/${first.id}/retry`,undefined,{cookie:''})).statusCode,401)
+    assert.equal((await retry(first.id)).statusCode,202);assert.equal((await retry(first.id)).statusCode,409)
+  }finally{gate.resolve()}
+  const second=(await f.idle()).jobs[0];assert.notEqual(first.id,second.id);assert.deepEqual(f.calls[0],f.calls[1]);assert.equal(f.calls.length,2)
+  const ctx=async id=>(await f.call('GET',`/api/jobs/${id}/context`)).json();assert.deepEqual((await ctx(second.id)).style,{id:s,name:'旧画风'});assert.equal((await ctx(second.id)).retryOf,first.id)
+  const adjusted={roleId:r,actionId:a,retryOf:second.id,template:'调整后的输入',images:[]}
+  f.respond(success);assert.equal((await f.post([adjusted])).statusCode,202)
+  const state=await f.idle(),result=await ctx(state.pictures[0].jobId)
+  assert.deepEqual(result.content,[{type:'input_text',text:'调整后的输入'}]);assert.equal(result.retryOf,second.id);assert.equal(result.style,undefined)
+  assert.deepEqual(state.recent.map(j=>j.status),['done','failed','failed']);assert.deepEqual(state.recent[2],first)
+  assert.equal((await f.post([adjusted])).statusCode,409);assert.equal((await retry(first.id)).statusCode,409);assert.equal((await retry(state.pictures[0].jobId)).statusCode,409);assert.equal(f.calls.length,3)
+})
+
+test('输入图按点击时宽高等比缩小，保持透明、方向和原图；重复引用、快照重试、调整及清理',async t=>{
+  const f=await fixture(t);f.token();f.bounds('16','12')
+  const [r,a,s]=Array.from({length:3},()=>randomUUID())
+  // 三种真实格式：半透明区的横向 PNG，EXIF 6 的横向 JPEG，透明竖向 WebP。
+  const wide='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAACgAAAAUCAYAAAD/Rn+7AAAAPklEQVR4nM3O0QkAIBCAUHP/nQtaoJ+DfDiAi2H7NkfiJE7iJE7iJE7iJE7iJE7iJE7iJE7iJE7iJM7fAy8HdBgCJnfy3doAAAAASUVORK5CYII='
+  const turned='data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/4QAiRXhpZgAATU0AKgAAAAgAAQESAAMAAAABAAYAAAAAAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAMABgDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAABwD/xAAYEAEAAwEAAAAAAAAAAAAAAAAAB0WDwv/EABUBAQEAAAAAAAAAAAAAAAAAAAYH/8QAHREAAQMFAQAAAAAAAAAAAAAAAAEFgQIDNDWxsv/aAAwDAQACEQMRAD8AYhpLdPtwSxpLdPtwkDPm0TxRUw7C3PlQ0SRyUc//2Q=='
+  const tall='data:image/webp;base64,UklGRiYAAABXRUJQVlA4TBkAAAAvC8ALEA8Q8x/zHwyBQIKQv82AA0T0P3IHAA=='
+  const edge='data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAABAAAAAMCAYAAABr5z2BAAAAH0lEQVR4nGNkIAD+gxFuwMRAIWAaNYBhNAwYBkEYAAD1FAIWMOv+4wAAAABJRU5ErkJggg=='
+  const role=(await f.put('role',r,{refs:[wide,edge,ref]})).roles[0],action=(await f.put('action',a,{refs:[turned]})).actions[0],style=(await f.put('style',s,{name:'水彩',refs:[tall]})).styles[0]
+  const images=[role.refs[0],action.refs[0],style.refs[0],...role.refs],pair={roleId:r,actionId:a,styleId:s,styleName:'水彩',template:'{{角色图1}}{{动作图1}}{{画风图1}}{{角色图1}}{{角色图2}}{{角色图3}}',images}
+  f.respond(()=>new Response('',{status:429}));await f.post([pair]);const first=(await f.idle()).jobs[0]
+  assert.match(first.error,/429/)
+  const urls=parts=>parts.filter(p=>p.type==='input_image').map(p=>p.image_url),payload=i=>urls(f.calls[i].input[0].content),ctx=async id=>(await f.call('GET',`/api/jobs/${id}/context`)).json()
+  const sent=payload(0),snapshot=urls((await ctx(first.id)).content)
+  assert.deepEqual(sent.slice(3),[sent[0],edge,ref]);assert.equal(snapshot[0],snapshot[3])
+  const {initializeImageMagick,ImageMagick}=await import('@imagemagick/magick-wasm'),{readFile}=await import('node:fs/promises')
+  await initializeImageMagick(await readFile(new URL(import.meta.resolve('@imagemagick/magick-wasm/magick.wasm'))))
+  const decoded=url=>ImageMagick.read(Buffer.from(url.split(',')[1],'base64'),im=>[im.width,im.height,im.format,im.getPixels(p=>p.toByteArray(0,0,1,1,'RGBA')[3])])
+  assert.deepEqual(sent.slice(0,3).map(decoded),[[16,8,'PNG',0],[6,12,'JPEG',255],[3,12,'WEBP',0]])
+  for(const [i,original] of [wide,turned,tall].entries()){
+    assert.deepEqual((await f.call('GET',images[i])).rawPayload,Buffer.from(original.split(',')[1],'base64'))
+    assert.deepEqual((await f.call('GET',snapshot[i])).rawPayload,Buffer.from(sent[i].split(',')[1],'base64'))
+  }
+  f.bounds('4','4');await f.restart()
+  await f.call('POST',`/api/jobs/${first.id}/retry`);const second=(await f.idle()).jobs[0]
+  assert.deepEqual(payload(1),sent);assert.deepEqual(urls((await ctx(second.id)).content),snapshot)
+  f.respond(success);await f.post([{...pair,retryOf:second.id}]);const result=(await f.idle()).pictures[0]
+  assert.deepEqual(decoded(payload(2)[0]),[4,2,'PNG',0]);assert.deepEqual((await f.call('GET',result.src)).rawPayload,Buffer.from(png,'base64'))
+  await f.call('DELETE',`/api/assets/role/${r}`,{pictureCount:1})
+  for(const path of snapshot.slice(0,3))assert.equal((await f.call('GET',path)).statusCode,404)
+  assert.equal((await f.call('GET',action.refs[0])).statusCode,200)
+})
+
+test('宽高各自默认 1536；无效配置不入队，缩图失败不发送也不替换原图',async t=>{
+  const f=await fixture(t);f.token();const r=randomUUID(),a=randomUUID()
+  const unreadable='data:image/jpeg;base64,/9j/AA==',role=(await f.put('role',r,{refs:[unreadable]})).roles[0];await f.put('action',a,{refs:[],prompt:'笑'})
+  const p=[{roleId:r,actionId:a}],env={NEWAPI_API_KEY:'test',NEWAPI_RESPONSES_URL:endpoint}
+  assert.deepEqual(readConfig(env).imageBounds,{width:1536,height:1536})
+  assert.deepEqual(readConfig({...env,NEWAPI_INPUT_MAX_HEIGHT:'900'}).imageBounds,{width:1536,height:900})
+  for(const [w,h] of [['0','12'],['1',''],['1.5','4'],['4','-1']]){f.bounds(w,h);assert.equal((await f.post(p)).statusCode,503)}
+  assert.deepEqual((await f.get()).jobs,[])
+  f.bounds('1','1');await f.post(p);const failed=(await f.idle()).jobs[0];assert.match(failed.error,/未发送到 New API/);assert.equal(f.calls.length,0)
+  assert.deepEqual((await f.call('GET',role.refs[0])).rawPayload,Buffer.from([255,216,255,0]))
 })

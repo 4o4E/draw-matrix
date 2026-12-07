@@ -1,5 +1,6 @@
 import Fastify from 'fastify'
 import serveStatic from '@fastify/static'
+import Piscina from 'piscina'
 import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
@@ -12,10 +13,18 @@ import { protect } from './access.mjs'
 const invalid=(message,statusCode=400)=>Object.assign(new Error(message),{statusCode})
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
+const scaledRef=(src,{width,height})=>src.replace(/\.(\w+)$/,`-${width}x${height}.$1`)
+function sentContent({content,resized}){
+  return resized?content.map(p=>resized[p.image_url]?{...p,image_url:resized[p.image_url]}:p):content
+}
 function* inputRefs(raw) {
   const input=JSON.parse(raw)
   if(input.content){
-    for(const part of input.content)if(part.type==='input_image')yield part.image_url
+    for(const part of input.content)if(part.type==='input_image'){
+      yield part.image_url
+      // 尚在准备或中途失败的任务也可能已写出部分缩图；按相同规则保护及回收。
+      if(input.imageBounds)yield scaledRef(part.image_url,input.imageBounds)
+    }
   }else{
     yield* input.role.refs
     yield* input.action.refs
@@ -23,9 +32,10 @@ function* inputRefs(raw) {
 }
 
 export function createApp({directory,dist,config,loginToken,concurrency=defaultConcurrency,generate=generateImage}) {
-  const app=Fastify({logger:false,bodyLimit:64*1024*1024})
+  const app=Fastify({logger:{level:'error'},bodyLimit:64*1024*1024})
   protect(app,loginToken)
   const media=join(directory,'media'); mkdirSync(media,{recursive:true})
+  const resizer=new Piscina({filename:new URL('./input-images.mjs',import.meta.url).href,minThreads:0,maxThreads:1,idleTimeout:60_000})
   const promptFile=join(directory,'prompt.txt')
   let instruction=existsSync(promptFile)?readFileSync(promptFile,'utf8'):defaultPrompt
   const db=new DatabaseSync(join(directory,'matrix.sqlite'))
@@ -53,6 +63,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   const enqueue=db.prepare("INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,'queued',?)")
   const jobContext=db.prepare('SELECT input FROM jobs WHERE id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
   const active=db.prepare("SELECT 1 FROM jobs WHERE roleId=? AND actionId=? AND status IN ('queued','running')"), filled=db.prepare('SELECT 1 FROM pictures WHERE roleId=? AND actionId=? LIMIT 1')
+  const jobById=db.prepare('SELECT * FROM jobs WHERE id=?'),latestId=db.prepare('SELECT id FROM jobs WHERE roleId=? AND actionId=? ORDER BY id DESC LIMIT 1')
   const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file,jobId) VALUES(?,?,?,?,?)')
   let revision=Date.now(), closing=false
   const running=new Set()
@@ -66,23 +77,32 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
   }
   async function execute(job) {
       try {
-        const cfg=config(),input=JSON.parse(job.input)
+        const input=JSON.parse(job.input),current=config()
+        const cfg=input.retryOf?{...current,model:input.model??current.model,toolModel:input.toolModel??current.toolModel}:current
         let content=input.content
         if(!content){
           // 旧队列未保存完整请求，按该任务提交时的规则还原；不套用新的覆盖规则。
           content=requestContent({...input,action:{refs:input.action.refs}})
           if(input.action.prompt)content.push({type:'input_text',text:`动作要求：${input.action.prompt}`})
         }
-        // 保存公开模型名和有序输入，与发往网关的内容共用来源；不存令牌或图片编码。
-        saveContext.run(JSON.stringify({...input,content,model:cfg.model,toolModel:cfg.toolModel}),job.id)
-        const {bytes,format}=await generate(content,media,cfg)
+        input.content=content
+        if(input.imageBounds && input.resized===undefined){
+          const images=new Map()
+          for(const p of content)if(p.type==='input_image')images.set(p.image_url,scaledRef(p.image_url,input.imageBounds))
+          input.resized=images.size?await resizer.run({media,images,...input.imageBounds}):null
+        }
+        // 历史与原样重试使用发送的同一份文件，素材库始终保留原图。
+        saveContext.run(JSON.stringify({...input,model:cfg.model,toolModel:cfg.toolModel}),job.id)
+        const {bytes,format}=await generate(sentContent(input),media,cfg)
         const id=randomUUID(),file=`${id}.${format}`
         writeFileSync(join(media,file),bytes,{flag:'wx'})
         try {transaction(()=>{record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})} catch(e){unlinkSync(join(media,file));throw e}
       } catch(e) {
         // 上游可能已计费。一次点击最多发一次请求，超时或断流后保留失败状态。
-        const reason=e.statusCode===503 || e.message?.startsWith('New API ') ? e.message : e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : '生成未完成：请检查网关连接、TLS 证书和本机存储。未自动重试。'
+        const code=e.cause?.code??e.code
+        const reason=e.statusCode===503 || e.message?.startsWith('New API ') || e.message?.startsWith('输入图无法读取或缩放') ? e.message : e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
         mark.run('failed',reason,job.id)
+        app.log.error({jobId:job.id,reason},'generation.failed')
       }
       revision++
   }
@@ -110,7 +130,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     const row=jobContext.get(req.params.id)
     if(!row)throw invalid('任务不存在。',404)
     const input=JSON.parse(row.input)
-    if(input.content)return {exact:true,content:input.content,model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels}
+    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf}
     // 旧任务没有保存组装后的请求，只展示当时确实记录的素材和文字。
     const content=[]
     if(input.instruction)content.push({type:'input_text',text:input.instruction})
@@ -206,15 +226,35 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     })
     revision++;cleanMedia(files);return state()
   })
+  function retrySource(id){
+    const job=jobById.get(id)
+    if(!job)throw invalid('原任务不存在。',404)
+    if(job.status!=='failed' || latestId.get(job.roleId,job.actionId).id!==job.id)throw invalid('只可重试此格最近一次失败的任务；请刷新查看最新状态。',409)
+    return job
+  }
+  app.post('/api/jobs/:id/retry',async(req,reply)=>{
+    transaction(()=>{
+      const job=retrySource(req.params.id),input=JSON.parse(job.input)
+      if(!input.content)throw invalid('旧任务未保存完整请求，请使用当前素材调整后生成。',409)
+      config()
+      enqueue.run(job.roleId,job.actionId,JSON.stringify({...input,retryOf:job.id}))
+    })
+    revision++;startWorker();reply.code(202);return state()
+  })
   app.post('/api/jobs',async(req,reply)=>{
     const {pairs,missingOnly}=req.body??{}
     if(!Array.isArray(pairs)||!pairs.length||typeof missingOnly!=='boolean')throw invalid('未选择有效的组合。')
-    config() // 配置可用后才允许创建付费任务。
+    const {imageBounds}=config() // 点击时固定上限，排队期间修改配置只影响之后提交的任务。
     transaction(()=>{for(const pair of pairs){
       const {roleId,actionId}=pair??{}
       if(typeof roleId!=='string'||typeof actionId!=='string')throw invalid('组合无效。')
       const role=asset.get(roleId),action=asset.get(actionId)
       if(role?.axis!=='role'||action?.axis!=='action')throw invalid('角色或动作不存在。')
+      if(pair.retryOf!==undefined){
+        if(!Number.isSafeInteger(pair.retryOf))throw invalid('原任务编号无效。')
+        const source=retrySource(pair.retryOf)
+        if(source.roleId!==roleId || source.actionId!==actionId || missingOnly)throw invalid('重试必须对应原任务的格子。')
+      }
       if(active.get(roleId,actionId) || (missingOnly && filled.get(roleId,actionId)))continue
       let style
       if(pair.styleId!=null){
@@ -231,7 +271,7 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
         if(!Array.isArray(pair.images)||images.length!==pair.images.length||images.some((p,i)=>p.image_url!==pair.images[i])||style?.name!==pair.styleName)
           throw invalid('参考素材已变化，请重新打开生成设置核对。',409)
       }
-      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}})}))
+      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}}),imageBounds,retryOf:pair.retryOf}))
     }})
     revision++;startWorker();reply.code(202);return state()
   })
@@ -240,6 +280,6 @@ export function createApp({directory,dist,config,loginToken,concurrency=defaultC
     if(!pic)throw invalid('图片已不存在。',404)
     db.prepare('DELETE FROM pictures WHERE id=?').run(req.params.id);revision++;unlinkSync(join(media,pic.file));return state()
   })
-  app.addHook('onClose',async()=>{closing=true;await Promise.all(running);db.close()})
+  app.addHook('onClose',async()=>{closing=true;await Promise.all(running);await resizer.destroy();db.close()})
   return {app,resume(){db.prepare("UPDATE jobs SET status='failed',error='上次运行中断，未自动重试。' WHERE status='running'").run();startWorker()}}
 }

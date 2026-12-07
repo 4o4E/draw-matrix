@@ -6,7 +6,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Field, FieldLabel } from '@/components/ui/field'
 import { Textarea } from '@/components/ui/textarea'
 import type { Job, Matrix } from './use-matrix'
-import { RequestContext } from './request-context'
+import { RequestContext, type Context } from './request-context'
 
 type Theme='system'|'light'|'dark'
 const themeNames={system:'跟随系统',light:'浅色',dark:'深色'}
@@ -53,24 +53,25 @@ export function PromptEditor({value,preset,save,close}:{value:string;preset:stri
 }
 
 const statuses={running:'生成中',queued:'等待中',done:'已完成',failed:'失败'}
-function JobContext({job,pair,close}:{job:Job;pair:string;close:()=>void}) {
-  return <Dialog open onOpenChange={open=>{if(!open)close()}}><DialogContent className="job-context">
+export function JobContext({job,pair,canRetry,retry,adjust,close}:{job:Job;pair:string;canRetry:boolean;retry:()=>Promise<void>;adjust:(context:Context)=>void;close:()=>void}) {
+  const [context,setContext]=useState<Context|null>(null),[sending,setSending]=useState(false),[issue,setIssue]=useState('')
+  return <Dialog open onOpenChange={open=>{if(!open && !sending)close()}}><DialogContent className="job-context" showCloseButton={!sending}>
     <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{pair} · {statuses[job.status]}</DialogDescription></DialogHeader>
-    {job.error && <p className="job-error">{job.error}</p>}
-    <RequestContext jobId={job.id} status={job.status}/>
+    {job.error && <p className="job-error break-words"><strong>失败原因：</strong>{job.error}</p>}
+    {job.status==='failed' && (canRetry?<div className="grid gap-2"><p className="queue-summary">重试会创建新任务，可能再次计费。也可使用当前素材调整后生成。</p>
+      <div className="flex flex-wrap gap-2"><Button disabled={!context?.exact||sending} onClick={async()=>{setSending(true);setIssue('');try{await retry();close()}catch(e){setIssue(e instanceof Error?e.message:'重试提交失败')}finally{setSending(false)}}}>{sending?'正在提交…':'按原请求重试'}</Button>
+      <Button variant="outline" disabled={!context||sending} onClick={()=>context && adjust(context)}>调整后生成</Button></div>{issue && <p className="job-error" role="alert">{issue}</p>}</div>:<p className="queue-summary">此格已有更新的任务。</p>)}
+    <RequestContext jobId={job.id} status={job.status} onLoad={setContext}/>
   </DialogContent></Dialog>
 }
-export function QueuePage({state,labels}:{state:Matrix;labels:ReadonlyMap<string,string>}) {
-  const [selected,setSelected]=useState<Job|null>(null)
-  const selectedJob=selected && (state.jobs.find(j=>j.id===selected.id) ?? state.recent.find(j=>j.id===selected.id) ?? selected)
+export function QueuePage({state,labels,select}:{state:Matrix;labels:ReadonlyMap<string,string>;select:(job:Job)=>void}) {
   const running=state.jobs.filter(j=>j.status==='running'),waiting=state.jobs.filter(j=>j.status==='queued')
   const entries=(jobs:Job[])=>jobs.map(j=><li key={j.id}><small>#{j.id}</small>
     <div><div className="job-pair"><strong>{labels.get(j.roleId)}</strong> / <span>{labels.get(j.actionId)}</span></div>{j.error && <p className="job-error">{j.error}</p>}</div>
-    <div className="job-entry"><span className="job-tag" data-status={j.status}>{statuses[j.status]}</span><Button variant="outline" size="sm" aria-label={`查看任务 #${j.id} 的上下文`} onClick={()=>setSelected(j)}>上下文</Button></div>
+    <div className="job-entry"><span className="job-tag" data-status={j.status}>{statuses[j.status]}</span><Button variant="outline" size="sm" aria-label={`查看任务 #${j.id} 的上下文`} onClick={()=>select(j)}>{j.status==='failed'?'详情 / 重试':'上下文'}</Button></div>
   </li>)
   return <main className="queue-page"><h1>生成队列</h1><p className="queue-summary">生成中 {running.length} / {state.concurrency}　·　等待 {waiting.length}</p>
     <h2>当前任务</h2>{running.length+waiting.length ? <ol>{entries(running)}{entries(waiting)}</ol> : <p className="queue-empty">暂无排队或生成中的任务</p>}
     <h2>最近结束</h2>{state.recent.length ? <ol>{entries(state.recent)}</ol> : <p className="queue-empty">暂无记录</p>}
-    {selectedJob && <JobContext key={selectedJob.id} job={selectedJob} pair={`${labels.get(selectedJob.roleId)} / ${labels.get(selectedJob.actionId)}`} close={()=>setSelected(null)}/>}
   </main>
 }

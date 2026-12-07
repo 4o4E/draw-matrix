@@ -10,14 +10,14 @@ import { Dialog, DialogContent } from '@/components/ui/dialog'
 import { AssetForm } from './asset-form'
 import { ExportRole, ImportActions } from './library-tools'
 import { axisName, pairKey, batchPairs, type Axis, type AssetKind, type Asset, type Pair, type Picture } from './matrix'
-import { useMatrix } from './use-matrix'
+import { useMatrix, type Job } from './use-matrix'
 import { ImageGallery, PictureViewer } from './picture-viewer'
-import { Navigation, PromptEditor, QueuePage, type Page } from './navigation'
-import { GenerationSettings, type GenerationInput } from './generation-settings'
+import { Navigation, PromptEditor, QueuePage, JobContext, type Page } from './navigation'
+import { GenerationSettings, type GenerationInput, type RetrySeed } from './generation-settings'
 import './studio.css'
 
-type Plan = { kind:'plan'; title:string; pairs:Pair[]; missingOnly:boolean }
-type Overlay = { kind:'asset'; axis:AssetKind; asset?:Asset } | Plan | { kind:'prompt'|'import' } | {kind:'export';role:Asset} | { kind:'pictures'; pictures:Picture[]; cell:string; deleteOnly:boolean } | { kind:'references'; slides:{src:string;alt:string}[]; index:number }
+type Plan = { kind:'plan'; title:string; pairs:Pair[]; missingOnly:boolean; seed?:RetrySeed }
+type Overlay = { kind:'asset'; axis:AssetKind; asset?:Asset } | Plan | {kind:'job';job:Job} | { kind:'prompt'|'import' } | {kind:'export';role:Asset} | { kind:'pictures'; pictures:Picture[]; cell:string; deleteOnly:boolean } | { kind:'references'; slides:{src:string;alt:string}[]; index:number }
 
 const narrowScreen=window.matchMedia('(max-width:700px), (pointer:coarse) and (max-height:520px) and (max-width:1000px)')
 function subscribeScreen(change:()=>void) {
@@ -71,6 +71,7 @@ function Studio() {
   const actions=!group ? state.actions : group==='untagged' ? state.actions.filter(a=>!a.tags?.length) : state.actions.filter(a=>a.tags?.includes(selectedTag))
   const roleIndex=paged ? Math.max(0,roles.findIndex(role=>role.id===selectedRole)) : 0
   const columns=paged ? roles.slice(roleIndex,roleIndex+1) : roles
+  const selectedJob=overlay?.kind==='job' && (state.jobs.find(j=>j.id===overlay.job.id)??state.recent.find(j=>j.id===overlay.job.id)??overlay.job)
   function removalFor(axis:AssetKind,asset:Asset){
     if(axis==='style')return {label:asset.name!,pictureCount:0,active:false,submit:async()=>{await request(`/api/assets/style/${asset.id}`,'DELETE');close()}}
     const column=axis==='role'?'roleId':'actionId',pictureCount=state!.pictures.reduce((count,p)=>count+Number(p[column]===asset.id),0)
@@ -139,7 +140,7 @@ function Studio() {
           </button> : <button className="thumbnail placeholder" disabled={busy||pending} aria-label={`生成首张：${cell}`} onClick={generate}><ImageIcon aria-hidden="true"/></button>}
           {count>1 && <span className="picture-count" aria-label={`共 ${count} 张`}>{count}</span>}
           {pending && <span className="cell-status" role="status" data-status={job.status}>{job.status==='running'?'生成中':'排队中'}</span>}
-          {job?.status==='failed' && <button className="cell-error" title={job.error??'查看失败原因'} onClick={()=>setPage('queue')}>生成失败 · 查看</button>}
+          {job?.status==='failed' && <button className="cell-error" title={job.error??'查看失败原因'} onClick={()=>setOverlay({kind:'job',job})}>生成失败 · 详情 / 重试</button>}
           <div className="cell-tools">
             <Button variant="ghost" size={latest?'icon-sm':'sm'} disabled={busy||pending} title={latest?'再生成一张':'生成首张'} aria-label={`生成：${cell}`} onClick={generate}>{latest?<RotateCcw/>:<><ImagePlus data-icon="inline-start"/>点击生成</>}</Button>
             <Button variant="ghost" size="icon-sm" disabled={busy||pending} title="生成设置" aria-label={`生成设置：${cell}`} onClick={()=>{setError('');setOverlay({kind:'plan',title:'生成设置',pairs:[pair],missingOnly:!latest})}}><Settings2/></Button>
@@ -156,15 +157,20 @@ function Studio() {
         <div className="style-images">{s.refs.map((src,i)=><button key={i} aria-label={`预览${s.name}画风图${i+1}`} onClick={()=>setOverlay({kind:'references',slides:s.refs.map((src,j)=>({src,alt:`${s.name} · 画风图${j+1}`})),index:i})}><img src={src} alt="" loading="lazy"/></button>)}</div>
         <Button variant="ghost" aria-label={`编辑画风：${s.name}`} onClick={()=>setOverlay({kind:'asset',axis:'style',asset:s})}>{s.name}<Pencil/></Button>{s.prompt && <p>{s.prompt}</p>}
       </article>)}</div></main>}
-    {page==='queue' && <QueuePage state={state} labels={labels}/>}</div>
+    {page==='queue' && <QueuePage state={state} labels={labels} select={job=>setOverlay({kind:'job',job})}/>}</div>
     {overlay?.kind==='pictures' ? <PictureViewer pictures={overlay.pictures} cell={overlay.cell} deleteOnly={overlay.deleteOnly} remove={id=>request(`/api/pictures/${id}`,'DELETE')} close={close}/>
       : overlay?.kind==='references' ? <ImageGallery slides={overlay.slides} index={overlay.index} close={close}/>
       : overlay?.kind==='import' ? <ImportActions known={knownTags} initialTag={selectedTag} reload={reload} close={close}/>
       : overlay?.kind==='export' ? <ExportRole role={overlay.role} label={labels.get(overlay.role.id)!} actions={actions} results={results} group={group} close={close}/>
+      : selectedJob ? <JobContext key={selectedJob.id} job={selectedJob} pair={`${labels.get(selectedJob.roleId)} · ${labels.get(selectedJob.actionId)}`} close={close}
+        canRetry={jobs.get(`${selectedJob.roleId}:${selectedJob.actionId}`)?.id===selectedJob.id}
+        retry={async()=>{try{await request(`/api/jobs/${selectedJob.id}/retry`,'POST')}catch(e){await reload();throw e}}}
+        adjust={ctx=>{const role=roles.find(r=>r.id===selectedJob.roleId),action=state.actions.find(a=>a.id===selectedJob.actionId);if(!role||!action){close();return}
+          setError('');setOverlay({kind:'plan',title:`调整任务 #${selectedJob.id}`,pairs:[{role,action}],missingOnly:false,seed:{id:selectedJob.id,template:ctx.template,styleId:ctx.style?.id}})}}/>
       : overlay && <Dialog open onOpenChange={open=>{if(!open && !busy)close()}}><DialogContent className={overlay.kind==='plan'?'generation-settings':'max-h-[90dvh] overflow-auto'}>
       {overlay.kind==='asset' && <AssetForm axis={overlay.axis} asset={overlay.asset} knownTags={knownTags} initialTag={selectedTag} instruction={state.instruction} save={asset=>save(overlay.axis,asset)} removal={overlay.asset && removalFor(overlay.axis,overlay.asset)} close={close}/>}
       {overlay.kind==='prompt' && <PromptEditor value={state.instruction} preset={state.defaultPrompt} save={instruction=>request('/api/prompt','PUT',{instruction})} close={close}/>}
-      {overlay.kind==='plan' && <GenerationSettings pairs={overlay.pairs} title={overlay.title} styles={state.styles} instruction={state.instruction} labels={labels} busy={busy} error={error} submit={inputs=>void submit(inputs,overlay.missingOnly)} close={close}/>}
+      {overlay.kind==='plan' && <GenerationSettings pairs={overlay.pairs} title={overlay.title} styles={state.styles} instruction={state.instruction} labels={labels} busy={busy} error={error} seed={overlay.seed} submit={inputs=>void submit(overlay.seed?inputs.map(p=>({...p,retryOf:overlay.seed!.id})):inputs,overlay.missingOnly)} close={close}/>}
     </DialogContent></Dialog>}</div>
 }
 
