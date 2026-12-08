@@ -46,7 +46,7 @@ export function Navigation({mobile,page,active,navigate,onPrompt}:{mobile:boolea
 export function PromptEditor({value,preset,save,close}:{value:string;preset:string;save:(s:string)=>Promise<void>;close:()=>void}) {
   const [draft,setDraft]=useState(value),[error,setError]=useState(''),[busy,setBusy]=useState(false)
   return <form className="flex flex-col gap-4" onSubmit={async e=>{e.preventDefault();if(!draft.trim()||busy)return;setBusy(true);try{await save(draft);close()}catch(e){setError(e instanceof Error?e.message:'保存失败')}finally{setBusy(false)}}}>
-    <DialogHeader><DialogTitle>生成提示词</DialogTitle><DialogDescription>未自定义提示词的动作使用这里的内容；不影响已提交的任务。</DialogDescription></DialogHeader>
+    <DialogHeader><DialogTitle>生成提示词</DialogTitle><DialogDescription>静态图动作默认使用这里的内容；含 GIF 的动作使用视频默认词。不影响已提交的任务。</DialogDescription></DialogHeader>
     <Field><FieldLabel htmlFor="sheet-instruction">共用提示词</FieldLabel><Textarea id="sheet-instruction" rows={5} value={draft} onChange={e=>setDraft(e.target.value)}/></Field>
     {error && <p role="alert" className="job-error">{error}</p>}<DialogFooter><Button type="button" variant="outline" onClick={()=>setDraft(preset)}>恢复预设</Button><Button type="submit" disabled={busy||!draft.trim()}>保存</Button></DialogFooter>
   </form>
@@ -57,11 +57,13 @@ export function JobContext({job,pair,canRetry,retry,adjust,close}:{job:Job;pair:
   const [context,setContext]=useState<Context|null>(null),[sending,setSending]=useState(false),[issue,setIssue]=useState('')
   return <Dialog open onOpenChange={open=>{if(!open && !sending)close()}}><DialogContent className="job-context" showCloseButton={!sending}>
     <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{pair} · {statuses[job.status]}</DialogDescription></DialogHeader>
+    <div className="job-context-scroll">
     {job.error && <p className="job-error break-words"><strong>失败原因：</strong>{job.error}</p>}
     {job.status==='failed' && (canRetry?<div className="grid gap-2"><p className="queue-summary">{context?.resumable?'继续获取原视频只查询已有方舟任务，不重新生成。调整后生成会创建新任务。':'重试会创建新任务，可能再次计费。也可使用当前素材调整后生成。'}</p>
       <div className="flex flex-wrap gap-2"><Button disabled={!context?.exact||sending} onClick={async()=>{setSending(true);setIssue('');try{await retry();close()}catch(e){setIssue(e instanceof Error?e.message:'重试提交失败')}finally{setSending(false)}}}>{sending?'正在提交…':context?.resumable?'继续获取原视频':'按原请求重试'}</Button>
       <Button variant="outline" disabled={!context||sending} onClick={()=>context && adjust(context)}>调整后生成</Button></div>{issue && <p className="job-error" role="alert">{issue}</p>}</div>:<p className="queue-summary">此格已有更新的任务。</p>)}
     <RequestContext jobId={job.id} status={job.status} onLoad={setContext}/>
+    </div>
   </DialogContent></Dialog>
 }
 export function QueuePage({state,labels,select}:{state:Matrix;labels:ReadonlyMap<string,string>;select:(job:Job)=>void}) {

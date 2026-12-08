@@ -465,6 +465,7 @@ test('Flash 显式视频模式、纯图片及 2.0 的边界',async t=>{
     assert.equal((await f.post([{...pair,videoMode}])).statusCode,202)
     const {id}= (await f.idle()).recent[0],ctx=(await f.call('GET',`/api/jobs/${id}/context`)).json(),req=requests.at(-1)
     assert.equal(ctx.videoMode,videoMode);assert.equal(req.omni_reference_task_type,videoMode)
+    assert.equal(req.content[0].text,'用角色图的角色重绘参考视频\n以下是角色图：【图片1】以下是动作参考：【视频1】');assert.equal(ctx.videoPrompt,req.content[0].text)
     assert.equal(req.ratio,videoMode==='reference'?undefined:'adaptive')
     assert.equal(req.duration,['edit','auto'].includes(videoMode)?-1:undefined)
     assert.equal(Boolean(ctx.videoSources?.[gif]),['auto','edit'].includes(videoMode))

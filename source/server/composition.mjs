@@ -1,6 +1,8 @@
 // 浏览器预览和服务端提交共用：只有编号图片是占位符，其他提示词始终是可编辑的文字。
 export const videoModes={edit:'编辑原视频',reference:'参考生成',extend:'延长视频',auto:'自动判断'}
-export const usesVideo=parts=>parts.some(p=>p.type==='input_image'&&p.image_url.endsWith('.gif'))
+const gifRef=src=>src.endsWith('.gif')||src.startsWith('data:image/gif;')
+export const defaultActionInstruction=(instruction,refs)=>refs.some(gifRef)?'用角色图的角色重绘参考视频':instruction
+export const usesVideo=parts=>parts.some(p=>p.type==='input_image'&&gifRef(p.image_url))
 // 同一份参数用于生成预览、任务快照及方舟请求。未指定的字段交给模型，不把默认值伪装成已发送值。
 export function videoParameters(mode){
   return {generate_audio:false,...(mode&&{omni_reference_task_type:mode}),
@@ -11,8 +13,8 @@ const token=(group,i)=>`{{${group}${i+1}}}`
 const tags=(asset,group)=>asset.refs.map((_,i)=>token(group,i)).join('')
 export function initialTemplate(instruction,role,action,style){
   if(style && /\{\{(?:角色图|动作图|画风图)\d+\}\}/u.test(style.prompt))return style.prompt
-  let value=(action.prompt||instruction)+'\n'+(role.prompt?role.prompt+'\n':'')+(action.refs.length?'':'本格未提供参考图，请依据动作文字绘制。\n')+'以下是角色图：'+tags(role,keys[0])
-  if(action.refs.length)value+='以下是参考图：'+tags(action,keys[1])
+  let value=(action.prompt||defaultActionInstruction(instruction,action.refs))+'\n'+(role.prompt?role.prompt+'\n':'')+(action.refs.length?'':'本格未提供参考图，请依据动作文字绘制。\n')+'以下是角色图：'+tags(role,keys[0])
+  if(action.refs.length)value+=(action.refs.some(gifRef)?'以下是动作参考：':'以下是参考图：')+tags(action,keys[1])
   if(style)value+='\n画风与笔触以画风参考为准。'+(style.prompt?'\n'+style.prompt:'')+(style.refs.length?'\n以下是画风图：'+tags(style,keys[2]):'')
   return value
 }

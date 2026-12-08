@@ -5,6 +5,7 @@
 node_modules/
 dist/
 /.workspace/
+/AGENTS.local.md
 /WORKLOG.md
 /instances.md
 /ref/

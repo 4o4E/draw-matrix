@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { axisName, type Asset, type AssetKind } from './matrix'
+import { defaultActionInstruction } from '../../server/composition.mjs'
 
 import { imageTypes, actionTypes, parseTags, TagField } from './library-tools'
 
@@ -75,9 +76,10 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
     },opts)
     return ()=>listeners.abort()
   },[asset,append,saving])
-  // 未自定义的动作只显示整表原文，不把它复制到动作记录里。
+  // 显示当前素材对应的默认词，但只保存显式覆盖。
+  const inherited=action?defaultActionInstruction(instruction,refs):instruction
   const prompt = promptDraft?.trim() ?? ''
-  const override = action && prompt === instruction ? '' : prompt
+  const override = action && prompt === inherited ? '' : prompt
   const valid = (!style||!!name.trim()) && (refs.length>0 || (!role && !!override))
   if(confirming && removal)return <>
     <DialogHeader><DialogTitle>删除{noun}「{removal.label}」？</DialogTitle><DialogDescription>
@@ -112,9 +114,9 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
       {action && <TagField value={tags} change={setTags} known={knownTags}/>}
       {!action && <Field><FieldLabel htmlFor="asset-prompt">{noun}提示词</FieldLabel><Textarea id="asset-prompt" value={promptDraft??''} onChange={e=>setPromptDraft(e.target.value)} placeholder={style?'画风说明，或含 {{画风图1}} 等编号图片的完整模板':'可选，描述角色外形特征'}/></Field>}
       {action && <Field>
-        <div className="flex items-center justify-between"><FieldLabel htmlFor="action-prompt">动作提示词（{override?'自定义':'跟随全局'}）</FieldLabel>
-          {promptDraft!==undefined && <Button type="button" variant="ghost" size="xs" onClick={()=>setPromptDraft(undefined)}>使用全局提示词</Button>}</div>
-        <Textarea id="action-prompt" value={promptDraft ?? instruction} onChange={e=>setPromptDraft(e.target.value===instruction ? undefined : e.target.value)} placeholder="留空使用全局提示词"/>
+        <div className="flex items-center justify-between"><FieldLabel htmlFor="action-prompt">动作提示词（{override?'自定义':'跟随默认'}）</FieldLabel>
+          {promptDraft!==undefined && <Button type="button" variant="ghost" size="xs" onClick={()=>setPromptDraft(undefined)}>使用默认提示词</Button>}</div>
+        <Textarea id="action-prompt" value={promptDraft ?? inherited} onChange={e=>setPromptDraft(e.target.value===inherited ? undefined : e.target.value)} placeholder="留空使用默认提示词"/>
       </Field>}
     </FieldGroup><DialogFooter>
       {removal && <Button type="button" variant="ghost" className="text-destructive sm:mr-auto" disabled={saving||reading} onClick={()=>{setError('');setConfirming(true)}}><Trash2/>删除{noun}</Button>}

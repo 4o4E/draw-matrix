@@ -3,7 +3,7 @@ import { Copy } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/textarea'
-import { compileTemplate, initialTemplate, usesVideo, videoModes, videoParameters, type VideoMode } from '../../server/composition.mjs'
+import { compileTemplate, defaultActionInstruction, initialTemplate, usesVideo, videoModes, videoParameters, type VideoMode } from '../../server/composition.mjs'
 import { RequestParts, VideoRequestSpecs } from './request-context'
 import type { Asset, Pair } from './matrix'
 
@@ -44,6 +44,6 @@ export function GenerationSettings({pairs,title,styles,instruction,labels,busy,e
     <div className="composer-layout"><div className="template-column"><label htmlFor="generation-template">生成模板</label><Textarea ref={editor} id="generation-template" value={template} spellCheck={false} onChange={e=>update(e.target.value)}/>
       {pairs.length>1 && <Button variant="outline" size="sm" onClick={()=>{setDrafts(Object.fromEntries(pairs.map((_,i)=>[i,template])));setProblem('')}}>将当前模板应用到整批</Button>}
       <h3>发送预览</h3>{invalid?<p role="alert" className="job-error">{invalid}</p>:preview && <RequestParts {...preview}/>}</div>
-      <aside aria-label="参考素材" className="composer-references"><Reference key={role.id} title="角色" asset={role} prompt={role.prompt} insert={insert}/><Reference key={action.id} title="动作" asset={action} prompt={action.prompt||instruction} insert={insert}/>{style && <Reference key={style.id} title="画风" asset={style} prompt={style.prompt} insert={insert}/>}</aside></div>
+      <aside aria-label="参考素材" className="composer-references"><Reference key={role.id} title="角色" asset={role} prompt={role.prompt} insert={insert}/><Reference key={action.id} title="动作" asset={action} prompt={action.prompt||defaultActionInstruction(instruction,action.refs)} insert={insert}/>{style && <Reference key={style.id} title="画风" asset={style} prompt={style.prompt} insert={insert}/>}</aside></div>
     {(error||problem) && <p role="alert" className="job-error">{error||problem}</p>}<DialogFooter><Button variant="outline" disabled={busy} onClick={close}>取消</Button><Button disabled={busy||!!invalid} onClick={confirm}>确认生成 {pairs.length} 张</Button></DialogFooter></>
 }
