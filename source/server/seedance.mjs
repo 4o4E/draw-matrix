@@ -5,7 +5,8 @@ import {pipeline} from 'node:stream/promises'
 import {setTimeout as delay} from 'node:timers/promises'
 import {errorEnvelope,gatewayError,readImageBounds} from './newapi.mjs'
 import {probe,mp4Of,isGif} from './video-media.mjs'
-const configError=message=>Object.assign(Error(message),{statusCode:503})
+import {invalid} from './http-errors.mjs'
+const configError=message=>invalid(message,503)
 export const videoProfile=env=>env.SEEDANCE_PROFILE?.trim()||(/2[-.]5/.test(env.SEEDANCE_MODEL)?(/flash/i.test(env.SEEDANCE_MODEL)?'2.5-flash':'2.5'):'2.0')
 export const supportsVideoMode=profile=>profile==='2.5'||profile==='2.5-flash'
 export function readVideoConfig(env){

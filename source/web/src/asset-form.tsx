@@ -7,15 +7,19 @@ import { Textarea } from '@/components/ui/textarea'
 import { Button } from '@/components/ui/button'
 import { axisName, type Asset, type AssetKind } from './matrix'
 import { defaultActionInstruction } from '../../server/composition.mjs'
+import {imageFormat} from '../../server/image-format.mjs'
 
 import { imageTypes, actionTypes, parseTags, TagField } from './library-tools'
 
-function pictureData(file: File): Promise<string> {
+async function pictureData(file:File,action:boolean):Promise<string>{
+  const format=imageFormat(new Uint8Array(await file.slice(0,24).arrayBuffer()))
+  if(!format||(!action&&format==='gif'))throw Error(action?'请选择静态 PNG、JPEG、WebP 或 GIF。':'请选择静态 PNG、JPEG 或 WebP。')
+  const type=`image/${format}`
   return new Promise((resolve,reject)=>{
     const reader=new FileReader()
     reader.onerror=()=>reject(new Error('无法读取所选图片。'))
     reader.onload=()=>resolve(reader.result as string)
-    reader.readAsDataURL(file)
+    reader.readAsDataURL(file.type===type?file:file.slice(0,file.size,type))
   })
 }
 
@@ -41,16 +45,15 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
     setReading(true)
     // 连续粘贴、拖入时按操作顺序追加，而不是按文件读取完成的顺序。
     const batch=imports.current.then(async()=>{
-      if(files.some(file=>!formats.split(',').includes(file.type))){setError(action?'请选择静态 PNG、JPEG、WebP 或 GIF。':'请选择静态 PNG、JPEG 或 WebP。');return}
       setError('')
       try{
-        const images=await Promise.all(files.map(pictureData))
+        const images=await Promise.all(files.map(file=>pictureData(file,action)))
         setRefs(current=>[...current,...images])
       }catch(issue){setError(issue instanceof Error?issue.message:'读取图片失败。')}
     })
     imports.current=batch
     void batch.then(()=>{if(imports.current===batch)setReading(false)})
-  },[saving,action,formats])
+  },[saving,action])
   useEffect(()=>{
     // 新建时遮罩和弹窗都接收文件；编辑时只在图片区接收，关闭即撤销监听。
     const inScope=(e:Event)=>!asset || (e.target instanceof Node && zone.current?.contains(e.target))
@@ -71,7 +74,7 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
       const data=e.clipboardData
       if(!data || !inScope(e))return
       if(data.types.includes('text/plain') && e.target instanceof HTMLElement && (e.target.matches('input:not([type=file]),textarea') || e.target.isContentEditable))return
-      const files=Array.from(data.files).filter(file=>file.type.startsWith('image/'))
+      const files=Array.from(data.files)
       if(files.length){e.preventDefault();append(files)}
     },opts)
     return ()=>listeners.abort()

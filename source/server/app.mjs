@@ -1,7 +1,6 @@
 import Fastify from 'fastify'
 import serveStatic from '@fastify/static'
 import Piscina from 'piscina'
-import { DatabaseSync } from 'node:sqlite'
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync, unlinkSync } from 'node:fs'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -12,7 +11,18 @@ import {isGif,mp4Of,editMp4Of,editVideoSources,prepareGif,previewGif,probe} from
 import { compileTemplate, initialTemplate, usesVideo, videoModes, videoParameters } from './composition.mjs'
 import { protect } from './access.mjs'
 
-const invalid=(message,statusCode=400)=>Object.assign(new Error(message),{statusCode})
+import {invalid,registerHttpErrors,errorDetails} from './http-errors.mjs'
+
+// Node 22 未给 SQLite 的一次性提示分配独立 warning code。仅在同步加载这个内置模块时过滤该提示。
+function loadSQLite(){
+  const emit=process.emitWarning
+  process.emitWarning=function(message,type,...rest){
+    if(type==='ExperimentalWarning' && message==='SQLite is an experimental feature and might change at any time')return
+    return emit.call(this,message,type,...rest)
+  }
+  try{return process.getBuiltinModule('node:sqlite')}finally{process.emitWarning=emit}
+}
+const {DatabaseSync}=loadSQLite()
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 const scaledRef=(src,{width,height})=>src.replace(/\.(\w+)$/,`-${width}x${height}.$1`)
@@ -33,8 +43,10 @@ function* inputRefs(raw) {
   }
 }
 
-export function createApp({directory,dist,config,getVideoProfile,loginToken,concurrency=defaultConcurrency,generate=generateImage,videoRequest=fetch,videoPollMs=5000}) {
-  const app=Fastify({logger:{level:'error'},bodyLimit:64*1024*1024})
+export function createApp({directory,dist,config,getVideoProfile,loginToken,concurrency=defaultConcurrency,generate=generateImage,videoRequest=fetch,videoPollMs=5000,logStream}) {
+  // Fastify 在响应头已发出后以 warn 记录流错误，客户端取消下载是 info；不打印正常访问流水。
+  const app=Fastify({logger:{level:'warn',stream:logStream,serializers:{err:errorDetails}},bodyLimit:64*1024*1024})
+  registerHttpErrors(app)
   protect(app,loginToken)
   const media=join(directory,'media'); mkdirSync(media,{recursive:true})
   const resizer=new Piscina({filename:new URL('./input-images.mjs',import.meta.url).href,minThreads:0,maxThreads:1,idleTimeout:60_000})
@@ -119,14 +131,17 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
         }
         transaction(()=>{if(video)saveContext.run(JSON.stringify(input),job.id);record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})
       } catch(e) {
-        for(const file of outputFiles)rmSync(file,{force:true})
-        if(closing && input?.kind==='video')return
+        if(closing && input?.kind==='video' && e.name==='AbortError'){
+          for(const file of outputFiles)rmSync(file,{force:true})
+          return
+        }
         if(e.terminal){input.remoteTerminal=true;saveContext.run(JSON.stringify(input),job.id)}
         // 上游可能已计费。一次点击最多发一次请求，超时或断流后保留失败状态。
         const code=e.cause?.code??e.code
         const reason=e.statusCode===503 || /^(?:New API |Seedance |输入图无法读取或缩放|视频处理失败)/.test(e.message) ? e.message : input?.kind==='video'?'Seedance 网络连接或本地文件处理失败。已保存的方舟任务号可继续查询；未自动重新提交。':e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
+        app.log.error({jobId:job.id,reason,...errorDetails(e)},'generation.failed')
         mark.run('failed',reason,job.id)
-        app.log.error({jobId:job.id,reason},'generation.failed')
+        for(const file of outputFiles)rmSync(file,{force:true})
       }
       revision++
   }
@@ -139,7 +154,6 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
       running.add(task)
     }
   }
-  app.setErrorHandler((e,_req,reply)=>{const status=e.statusCode||500;reply.code(status).send({error:status===500?'本机服务处理失败，请检查数据目录。':status===413?'本次上传超过 64 MiB，请减少参考图或缩小图片。':e.message})})
   app.register(serveStatic,{root:dist,index:'index.html',cacheControl:false})
   app.register(serveStatic,{root:media,prefix:'/media/',decorateReply:false,index:false,cacheControl:false})
   app.get('/api/health',async()=>({service:'draw-matrix',login:'required'}))
@@ -212,11 +226,10 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     try {
       const refs=body.refs.map(ref=>{
         if(existing.has(ref))return ref
-        if(typeof ref!=='string')throw invalid('参考图格式无效。')
-        const comma=ref.indexOf(','),header=ref.slice(0,comma)
-        if(!/^data:image\/(png|jpeg|webp|gif);base64$/.test(header))throw invalid('不支持此参考素材格式。')
+        if(typeof ref!=='string'||!ref.startsWith('data:'))throw invalid('参考图格式无效。')
+        const comma=ref.indexOf(',')
+        if(comma<0||!ref.slice(0,comma).endsWith(';base64'))throw invalid('参考图编码无效。')
         const bytes=Buffer.from(ref.slice(comma+1),'base64'),format=referenceFormat(bytes,axis)
-        if(header!==`data:image/${format};base64`)throw invalid('参考图内容与格式不匹配。')
         return storeRef(bytes,format,created)
       })
       if(created.some(isGif)){
@@ -303,7 +316,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
       const sourceRole={prompt:role.prompt,refs:JSON.parse(role.refs)},sourceAction={prompt:action.prompt,refs:JSON.parse(action.refs)}
       const template=pair.template===undefined?initialTemplate(instruction,sourceRole,sourceAction,style):pair.template
       let compiled
-      try{compiled=compileTemplate(template,sourceRole,sourceAction,style)}catch(e){throw invalid(e.message)}
+      try{compiled=compileTemplate(template,sourceRole,sourceAction,style)}catch(e){throw invalid(e.message,400,'生成模板校验失败。')}
       if(pair.template!==undefined){
         const images=compiled.content.filter(p=>p.type==='input_image')
         if(!Array.isArray(pair.images)||images.length!==pair.images.length||images.some((p,i)=>p.image_url!==pair.images[i])||style?.name!==pair.styleName)
@@ -325,7 +338,10 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   app.addHook('onClose',async()=>{closing=true;stopping.abort();await Promise.all(running);await resizer.destroy();db.close()})
   return {app,resume(){
     // 已取到方舟任务号只续查；创建结果未知时不能安全地重复计费请求。
-    db.exec("UPDATE jobs SET status='queued' WHERE status='running' AND remoteId IS NOT NULL; UPDATE jobs SET status='failed',error='上次运行中断，未自动重试。' WHERE status='running'")
+    db.exec("UPDATE jobs SET status='queued' WHERE status='running' AND remoteId IS NOT NULL")
+    const reason='上次运行中断，未自动重试。'
+    for(const {id} of db.prepare("UPDATE jobs SET status='failed',error=? WHERE status='running' RETURNING id").all(reason))
+      app.log.error({jobId:id,reason},'generation.failed')
     startWorker()
   }}
 }

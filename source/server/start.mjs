@@ -12,8 +12,12 @@ const container=process.argv.includes('--container')
 const settings=container ? ()=>process.env : ()=>parseEnv(readFileSync(envFile,'utf8'))
 const initial=settings()
 const {app,resume}=createApp({directory:path('../../data/'),dist:path('../web/dist/'),getVideoProfile:()=>videoProfile(settings()),config:kind=>(kind==='video'?readVideoConfig:readConfig)(settings()),concurrency:readConcurrency(initial),loginToken:initial.LOGIN_TOKEN})
-const url=await app.listen({host:container?'0.0.0.0':'127.0.0.1',port:4198})
+const host=container?'0.0.0.0':'127.0.0.1'
+await app.listen({host,port:4198})
+const url=`http://${host}:${app.server.address().port}`
 process.once('SIGTERM',()=>void app.close())
 process.once('SIGINT',()=>void app.close())
-resume(); console.log(`生成表格：${url}`)
-if(process.argv.includes('--open') && process.platform==='win32')execFile('rundll32.exe',['url.dll,FileProtocolHandler',url])
+resume(); console.log(`app run at ${url}`)
+if(process.argv.includes('--open') && process.platform==='win32')execFile('rundll32.exe',['url.dll,FileProtocolHandler',url],error=>{
+  if(error)app.log.error({code:error.code},'browser.open.failed')
+})

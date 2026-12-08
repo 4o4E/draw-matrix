@@ -1,19 +1,19 @@
 import { createReadStream } from 'node:fs'
 import { extname, join } from 'node:path'
 import yazl from 'yazl'
-import { imageFormat } from './newapi.mjs'
+import {imageFormat} from './image-format.mjs'
+import {invalid as bad} from './http-errors.mjs'
 import {isGif,mp4Of} from './video-media.mjs'
-
-const bad=message=>Object.assign(new Error(message),{statusCode:400})
 
 export function cleanTags(values) {
   if(!Array.isArray(values) || values.some(t=>typeof t!=='string'))throw bad('标签必须是文字列表。')
   return [...new Set(values.map(t=>t.trim()).filter(Boolean))]
 }
 
-export function staticFormat(bytes) {
+export function referenceFormat(bytes,axis){
   const format=imageFormat(bytes)
-  if(!format)throw bad('只接受静态 PNG、JPEG 或 WebP，不支持 GIF 等格式。')
+  if(format==='gif' && axis==='action')return format
+  if(!format||format==='gif')throw bad(axis==='action'?'只接受静态 PNG、JPEG、WebP 或动作 GIF。':'只接受静态 PNG、JPEG 或 WebP，不支持 GIF 等格式。')
   if(format==='jpeg')return format
   const png=format==='png'
   // 按容器块边界读取：压缩像素中的 acTL 或 ANIM 字节并不代表动图。
@@ -29,11 +29,6 @@ export function staticFormat(bytes) {
     i=next
   }
   return format
-}
-
-export function referenceFormat(bytes,axis){
-  if(axis==='action' && bytes.length>=13 && /^GIF8[79]a$/.test(bytes.toString('ascii',0,6)) && bytes.readUInt16LE(6) && bytes.readUInt16LE(8))return 'gif'
-  return staticFormat(bytes)
 }
 
 function safeName(text) {
@@ -53,7 +48,7 @@ export function registerExport(app,db,media) {
   ) SELECT * FROM versions WHERE ?=1 OR seq=newest ORDER BY ordinal,version`)
   app.get('/api/roles/:id/export.zip',async(req,reply)=>{
     const role=roleName.get(req.params.id)
-    if(!role)throw Object.assign(new Error('角色不存在。'),{statusCode:404})
+    if(!role)throw bad('角色不存在。',404)
     const {tag=null,untagged,history}=req.query
     if((tag!==null && typeof tag!=='string') || (untagged && tag!==null))throw bad('导出分组无效。')
     const rows=images.all(req.params.id,tag,tag,Number(untagged==='1'),Number(history==='1'))

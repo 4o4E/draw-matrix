@@ -1,7 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
-import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -10,6 +9,7 @@ import { createApp } from './app.mjs'
 import { defaultPrompt,generateImage,readConcurrency,readConfig } from './newapi.mjs'
 import {readVideoConfig,videoProfile} from './seedance.mjs'
 import {probe,mp4Of,previewGif} from './video-media.mjs'
+const {DatabaseSync}=process.getBuiltinModule('node:sqlite')
 
 const png='iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aRuoAAAAASUVORK5CYII=',ref=`data:image/png;base64,${png}`
 const sse=(...events)=>new Response(events.map(e=>`data: ${JSON.stringify(e)}\r\n\r\n`).join('')+'data: [DONE]\r\n\r\n',{headers:{'Content-Type':'text/event-stream'}})
@@ -19,11 +19,11 @@ const waitForSlot=gate=>Promise.race([gate.promise,new Promise((_,reject)=>Abort
 
 const loginToken='offline-tests-only-not-a-deployment-token'
 const endpoint='https://gateway.example.test/v1/responses'
-async function fixture(t,{videoEnv={},videoRequest}={}) {
+async function fixture(t,{videoEnv={},videoRequest,logStream}={}) {
   const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web')
   mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
   const calls=[];let env={},dispatch=success,instance,session
-  const start=async(token=loginToken)=>{instance=createApp({directory,dist,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
+  const start=async(token=loginToken)=>{instance=createApp({directory,dist,logStream,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
     assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch()
   })});instance.resume()
     const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token}})
@@ -36,6 +36,28 @@ async function fixture(t,{videoEnv={},videoRequest}={}) {
   const put=async(axis,id,data)=>{const r=await call('PUT',`/api/assets/${axis}/${id}`,data);assert.equal(r.statusCode,200,r.body);return r.json()}
   return {directory,calls,call,get,idle,put,token:(limit)=>{env={NEWAPI_RESPONSES_URL:endpoint,NEWAPI_API_KEY:'unit-test-only',...(limit!==undefined && {NEWAPI_MAX_CONCURRENCY:String(limit)})}},bounds:(width,height)=>Object.assign(env,{NEWAPI_INPUT_MAX_WIDTH:width,NEWAPI_INPUT_MAX_HEIGHT:height}),respond:fn=>{dispatch=fn},restart:async(prep,token)=>{await instance.app.close();prep?.();await start(token)},post:(pairs,missingOnly=false)=>call('POST','/api/jobs',{pairs,missingOnly})}
 }
+
+test('健康检查静默；鉴权、缺图、解析及限流失败可按请求号查到且不泄露输入',async t=>{
+  const lines=[],f=await fixture(t,{logStream:{write:line=>lines.push(JSON.parse(line))}})
+  const secret='sentinel-private-input'
+  assert.equal((await f.call('GET','/api/health')).statusCode,200);assert.deepEqual(lines,[])
+  for(const [status,method,url,payload,headers] of [
+    [401,'GET','/api/state',undefined,{cookie:''}],
+    [403,'POST','/api/jobs',{}, {origin:'https://cross-site.example'}],
+    [404,'GET','/media/missing?token='+secret],
+    [400,'POST','/api/jobs','{'+secret,{'content-type':'application/json'}],
+    [413,'POST','/api/login',{token:secret.repeat(300)}],
+    ...Array.from({length:10},(_,i)=>[i<8?401:429,'POST','/api/login',{token:secret}])
+  ]){
+    const before=lines.length,response=await f.call(method,url,payload,headers)
+    assert.equal(response.statusCode,status);assert.equal(lines.length,before+1)
+    const line=lines.at(-1);assert.equal(line.msg,'request.failed');assert.equal(line.statusCode,status);assert.ok(line.reason)
+    assert.equal(line.reqId,response.json().reqId);assert.equal(line.reqId,response.headers['x-request-id'])
+    if(status===404)assert.equal(line.route,'/media/*')
+    if(status===413)assert.match(response.json().error,/4 KiB/)
+  }
+  assert.doesNotMatch(JSON.stringify(lines),new RegExp(`${secret}|${loginToken}`))
+})
 
 test('共享 Token 保护首页、接口和原图；重启复用缓存，退出仅清除本机，更换 Token 拒绝旧凭据',async t=>{
   const f=await fixture(t),visitor={cookie:'',host:'draw.example.test',origin:'https://draw.example.test'}
@@ -193,6 +215,24 @@ test('角色与动作可不命名、改名和清空；清除动作覆盖后使�
   await f.post(pairs);await f.idle();assert.match(f.calls[1].input[0].content[0].text,/^画素描\n/)
   assert.equal((await f.call('PUT',`/api/assets/role/${r}`,{name:'只有名',refs:[]})).statusCode,400)
   assert.equal((await f.call('PUT',`/api/assets/action/${a}`,{name:'只有名',prompt:'  ',refs:[]})).statusCode,400)
+})
+
+test('参考图以后端实际内容保存：错误、空白或通用 MIME 不改变图片和后缀',async t=>{
+  const f=await fixture(t)
+  for(const [axis,group] of [['role','roles'],['action','actions'],['style','styles']]){
+    const refs=['image/jpeg','','application/octet-stream','text/plain'].map(type=>`data:${type};base64,${png}`)
+    const saved=await f.put(axis,randomUUID(),{name:'样例',refs})
+    for(const src of saved[group][0].refs){
+      assert.match(src,/\.png$/);const image=await f.call('GET',src)
+      assert.equal(image.headers['content-type'],'image/png');assert.deepEqual(image.rawPayload,Buffer.from(png,'base64'))
+    }
+    assert.deepEqual(saved.jobs,[])
+  }
+  const url=`/api/assets/role/${randomUUID()}`
+  for(const input of ['data:image/png;base64,bm90IGFuIGltYWdl','data:image/png,'+png,motionRef.replace('image/gif','image/png')]){
+    const response=await f.call('PUT',url,{refs:[input]});assert.equal(response.statusCode,400)
+    assert.ok(response.json().reqId);assert.equal(response.headers['x-request-id'],response.json().reqId)
+  }
 })
 
 test('批量导入独立动作，标签去重、持久化；损坏的 GIF、APNG 和动态 WebP 不入库',async t=>{
@@ -414,7 +454,8 @@ test('Seedance 按实际 GIF 引用选路：本地转码、托管 MP4、多模�
     return Response.json({status:'succeeded',resolution:'720p',seed:0,content:{video_url:out}})
   }})
   const r=randomUUID(),a=randomUUID(),pair={roleId:r,actionId:a},role=(await f.put('role',r,{refs:[ref]})).roles[0]
-  const action=(await f.put('action',a,{refs:[motionRef]})).actions[0],src=action.refs[0],get=path=>f.call('GET',path),ctx=async id=>(await get(`/api/jobs/${id}/context`)).json()
+  const action=(await f.put('action',a,{refs:[motionRef.replace('image/gif','image/png')]})).actions[0],src=action.refs[0],get=path=>f.call('GET',path),ctx=async id=>(await get(`/api/jobs/${id}/context`)).json()
+  assert.match(src,/\.gif$/)
   assert.deepEqual((await get(src)).rawPayload,motion);assert.equal(uploads,0);assert.equal(creates,0)
   const info=await probe(join(f.directory,'media',basename(mp4Of(src))),'mov');assert.equal(info.seconds,2);assert.ok(info.width*info.height>=407696)
   const template='跟随{{动作图1}}的节奏，让{{角色图1}}重复{{动作图1}}',p={...pair,template,images:[src,role.refs[0],src]}

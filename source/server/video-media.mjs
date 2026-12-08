@@ -2,15 +2,15 @@ import {execFile} from 'node:child_process'
 import {promisify} from 'node:util'
 import {existsSync,renameSync,rmSync} from 'node:fs'
 import {join,basename} from 'node:path'
+import {invalid as bad} from './http-errors.mjs'
 const exec=promisify(execFile)
 export const mp4Of=path=>path.slice(0,-4)+'.mp4'
 export const editMp4Of=src=>src.slice(0,-4)+'-4s.mp4'
 export const isGif=path=>path.endsWith('.gif')
 
-const bad=message=>Object.assign(new Error(message),{statusCode:400})
 async function tool(binary,args){
   try{return (await exec(binary,['-v','error',...args],{windowsHide:true,timeout:120_000,maxBuffer:64*1024})).stdout}
-  catch(e){if(e.code==='ENOENT')throw Object.assign(Error(`请安装 ${binary} 并加入服务的 PATH。`),{statusCode:503});throw bad(`视频处理失败（${binary}）：文件损坏、格式不受支持或转换超时。`)}
+  catch(e){if(e.code==='ENOENT')throw bad(`请安装 ${binary} 并加入服务的 PATH。`,503);throw bad(`视频处理失败（${binary}）：文件损坏、格式不受支持或转换超时。`)}
 }
 export async function probe(file,format){
   const fields=format==='mov'?'width,height,duration,avg_frame_rate,nb_frames':'width,height'

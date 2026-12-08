@@ -1,6 +1,8 @@
 import { readFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 import { EventSourceParserStream } from 'eventsource-parser/stream'
+import {imageFormat} from './image-format.mjs'
+import {invalid} from './http-errors.mjs'
 
 export const defaultPrompt='用角色图的角色重绘参考图表情，需要保持参考图的画风和笔触，只使用角色图的外形特征'
 export const defaultConcurrency=4
@@ -13,22 +15,17 @@ export function readConcurrency(values) {
 }
 function inputLimit(values,name){
   const raw=values[name]??'1536',value=Number(raw)
-  if(!/^\d+$/.test(raw)||!Number.isSafeInteger(value)||value<1)throw Object.assign(new Error(`${name} 必须是正整数（像素）。`),{statusCode:503})
+  if(!/^\d+$/.test(raw)||!Number.isSafeInteger(value)||value<1)throw invalid(`${name} 必须是正整数（像素）。`,503)
   return value
 }
 export const readImageBounds=values=>({width:inputLimit(values,'NEWAPI_INPUT_MAX_WIDTH'),height:inputLimit(values,'NEWAPI_INPUT_MAX_HEIGHT')})
 export function readConfig(values) {
   const key = values.NEWAPI_API_KEY?.trim()
-  if (!key) throw Object.assign(new Error('请配置 NEWAPI_API_KEY，再点击生成。'), {statusCode:503})
+  if (!key) throw invalid('请配置 NEWAPI_API_KEY，再点击生成。',503)
   const endpoint=values.NEWAPI_RESPONSES_URL?.trim()
-  if(!endpoint || !URL.canParse(endpoint) || new URL(endpoint).protocol!=='https:')throw Object.assign(new Error('请配置完整的 HTTPS NEWAPI_RESPONSES_URL。'),{statusCode:503})
+  if(!endpoint || !URL.canParse(endpoint) || new URL(endpoint).protocol!=='https:')throw invalid('请配置完整的 HTTPS NEWAPI_RESPONSES_URL。',503)
   return {endpoint,key,model:values.NEWAPI_IMAGE_MODEL || 'gpt-5.6-sol',toolModel:values.NEWAPI_IMAGE_TOOL_MODEL || 'gpt-image-2',
     imageBounds:readImageBounds(values)}
-}
-export function imageFormat(bytes) {
-  if (bytes.length>=24 && bytes.subarray(0,8).equals(Buffer.from('89504e470d0a1a0a','hex'))) return 'png'
-  if (bytes.length>=4 && bytes[0]===255 && bytes[1]===216 && bytes[2]===255) return 'jpeg'
-  if (bytes.length>=16 && bytes.toString('ascii',0,4)==='RIFF' && bytes.toString('ascii',8,12)==='WEBP') return 'webp'
 }
 
 export function requestContent({role,action,instruction=defaultPrompt}) {
@@ -115,6 +112,6 @@ export async function generateImage(parts, media, config, request=fetch) {
   }
   if (!completed || !result) throw new Error('New API 未返回完整图片；未自动重试。')
   const bytes=Buffer.from(result,'base64'),format=imageFormat(bytes)
-  if (!format) throw new Error('New API 返回的结果不是可识别的图片。')
+  if (!format||format==='gif') throw new Error('New API 返回的结果不是可识别的图片。')
   return {bytes,format}
 }
