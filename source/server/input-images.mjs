@@ -1,6 +1,8 @@
 import { basename, extname, join } from 'node:path'
 import { existsSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { ImageMagick, initializeImageMagick, MagickImageInfo, Orientation, ResourceLimits } from '@imagemagick/magick-wasm'
+import {execFile} from 'node:child_process'
+import {promisify} from 'node:util'
 
 // Piscina 在独立线程加载本模块。缩放串行以限制解码峰值，已送出的网关请求照常并行。
 await initializeImageMagick(readFileSync(new URL(import.meta.resolve('@imagemagick/magick-wasm/magick.wasm'))))
@@ -32,4 +34,20 @@ export default function prepare({media,images,width,height}) {
     ;(replacements??={})[src]=dest
   }
   return replacements
+}
+
+export async function thumbnail({source,tmp}){
+  const edge=360
+  if(source.endsWith('.gif')){
+    // 保留图帧时间与透明度，仅读一轮；不用为 Seedance 延长、补帧过的 MP4 生成展示图。
+    const filter=`scale=w='min(${edge},iw)':h='min(${edge},ih)':force_original_aspect_ratio=decrease:flags=lanczos,split[a][b];[a]palettegen[p];[b][p]paletteuse`
+    await promisify(execFile)('ffmpeg',['-v','error','-nostdin','-y','-protocol_whitelist','file,pipe','-ignore_loop','1','-f','gif','-i',source,'-filter_complex_threads','1','-filter_complex',filter,'-fps_mode','passthrough','-loop','0','-f','gif',tmp],{windowsHide:true,timeout:120000})
+  }else{
+    ImageMagick.read(readFileSync(source),image=>{
+      image.autoOrient()
+      if(image.width>edge||image.height>edge)image.resize(edge,edge)
+      image.strip();image.quality=82
+      image.write('WEBP',bytes=>writeFileSync(tmp,bytes))
+    })
+  }
 }

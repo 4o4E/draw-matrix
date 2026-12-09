@@ -1,10 +1,11 @@
 import { useState } from 'react'
-import { Check, Copy } from 'lucide-react'
+import { Copy } from 'lucide-react'
+import {toast} from 'sonner'
 import { Button } from '@/components/ui/button'
 
 async function imagePng(src: string) {
   const response = await fetch(src)
-  if (!response.ok) throw new Error(`图片读取失败：${response.status}`)
+  if (!response.ok) throw new Error(`原图加载失败（HTTP ${response.status}）`)
   const blob = await response.blob()
   if (blob.type === 'image/png') return blob
   const url = URL.createObjectURL(blob)
@@ -20,13 +21,19 @@ async function imagePng(src: string) {
 }
 
 export function ResultCopy({ src, label }: { src: string; label: string }) {
-  const [status, setStatus] = useState<'ready'|'copied'|'error'>('ready')
+  const [copying,setCopying]=useState(false)
+  const title=src.endsWith('.gif')?'复制静态帧':'复制图片'
   async function copy() {
+    setCopying(true)
+    const notice=toast.loading('正在加载原图…',{description:label})
     try {
-      // 在用户点击期间先提交写入请求；图片可以稍后完成解码。
-      await navigator.clipboard.write([new ClipboardItem({ 'image/png': imagePng(src) })])
-      setStatus('copied')
-    } catch { setStatus('error') }
+      // 不先 await 下载：Safari 等浏览器要求在用户点击的同一轮发起剪贴板写入。
+      await navigator.clipboard.write([new ClipboardItem({'image/png':imagePng(src)})])
+      toast.success('复制完成',{id:notice,description:label,duration:2500})
+    } catch(e){
+      const reason=e instanceof Error&&e.name==='NotAllowedError'?'请允许浏览器写入剪贴板。':e instanceof Error?e.message:'未能读取原图或写入剪贴板。'
+      toast.error('复制失败',{id:notice,description:reason,duration:5000})
+    }finally{setCopying(false)}
   }
-  return <><Button type="button" size="icon-sm" variant="ghost" title="复制图片" aria-label={`复制图片：${label}`} onClick={copy} onBlur={()=>setStatus('ready')}>{status==='copied' ? <Check/> : <Copy/>}</Button><span role="status" className={status==='error' ? 'copy-error' : 'sr-only'}>{status==='copied' ? '已复制图片' : status==='error' ? '复制失败，请检查浏览器剪贴板权限。' : ''}</span></>
+  return <Button type="button" size="icon-sm" variant="ghost" title={title} disabled={copying} aria-label={`${title}：${label}`} onClick={copy}><Copy/></Button>
 }

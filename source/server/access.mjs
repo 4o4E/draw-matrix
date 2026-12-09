@@ -35,7 +35,7 @@ export function protect(app,token) {
   })
   app.addHook('onSend',(req,reply,payload,done)=>{
     // 文件地址不变，私有缓存按 Cookie 隔离；重启服务不改变缓存键。
-    if(req.routeOptions.url==='/media/*' && [200,206,304].includes(reply.statusCode)){
+    if((req.routeOptions.url==='/media/*'||req.routeOptions.url==='/thumb/v1/:file') && [200,206,304].includes(reply.statusCode)){
       reply.header('Cache-Control',`private, max-age=${week}, immutable`).header('Vary','Cookie')
     }
     done(null,payload)

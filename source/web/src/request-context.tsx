@@ -1,25 +1,32 @@
 import { useEffect, useState } from 'react'
 import { videoModes, type VideoMode, type VideoParameters, type Part } from '../../server/composition.mjs'
+import {Dialog as PreviewDialog} from 'radix-ui'
+import {ImageGallery,type GallerySlide} from './image-gallery'
+import {thumb} from './thumb'
 
 export function RequestParts({content,imageLabels=[],videoSources,videoPrompt}:{content:Part[];imageLabels?:string[];videoSources?:Record<string,string>;videoPrompt?:string}){
-  let ref=0
-  function media(src:string,key:number,label:string|undefined){
-    const gif=src.endsWith('.gif'),href=videoSources?.[src]??(gif?src.slice(0,-4)+'.mp4':src)
-    return <a key={key} href={href} target="_blank" rel="noreferrer"><img src={src} alt={label??(gif?'参考视频':'参考图')}/></a>
-  }
-  if(videoPrompt===undefined)return <p className="context-input">{content.map((p,i)=>p.type==='input_text'?p.text:media(p.image_url,i,imageLabels[ref++]))}</p>
-
-  // 方舟对图片和视频分别编号，每次引用都在原句的位置显示当次发送的素材。
-  const refs=new Map<string,{src:string;label:string}>()
+  const [selected,setSelected]=useState<number|null>(null),[root,setRoot]=useState<HTMLDivElement|null>(null)
+  const slides:GallerySlide[]=[],tokens=new Map<string,number>()
   let images=0,videos=0
-  for(const p of content)if(p.type==='input_image'){
-    const kind=p.image_url.endsWith('.gif')?`视频${++videos}`:`图片${++images}`
-    refs.set(`【${kind}】`,{src:p.image_url,label:imageLabels[ref++]??kind})
+  for(const part of content)if(part.type==='input_image'){
+    const src=part.image_url,gif=src.endsWith('.gif'),token=gif?`视频${++videos}`:`图片${++images}`
+    tokens.set(`【${token}】`,slides.length)
+    slides.push({src,alt:imageLabels[slides.length]??token,...(gif&&{videoSrc:videoSources?.[src]??src.slice(0,-4)+'.mp4'})})
   }
-  return <p className="context-input">{videoPrompt.split(/(【(?:图片|视频)[1-9]\d*】)/u).map((text,i)=>{
-    const item=refs.get(text)
-    return item?media(item.src,i,item.label):text
-  })}</p>
+  function media(index:number,key:number){
+    const {src,alt}=slides[index]
+    return <button type="button" key={key} aria-label={`预览${alt}`} onClick={()=>setSelected(index)}><img src={thumb(src)} alt={alt} loading="lazy"/></button>
+  }
+  let ref=0
+  return <><p className="context-input">{videoPrompt===undefined?content.map((p,i)=>p.type==='input_text'?p.text:media(ref++,i)):videoPrompt.split(/(【(?:图片|视频)[1-9]\d*】)/u).map((text,i)=>{
+    const index=tokens.get(text)
+    return index===undefined?text:media(index,i)
+  })}</p>{selected!==null&&<PreviewDialog.Root open onOpenChange={open=>{if(!open)setSelected(null)}}><PreviewDialog.Portal>
+    <PreviewDialog.Content className="reference-preview-shell" aria-describedby={undefined}>
+      <PreviewDialog.Title className="sr-only">参考素材预览</PreviewDialog.Title><div ref={setRoot}/>
+      {root&&<ImageGallery root={root} slides={slides} index={selected} preferVideo close={()=>setSelected(null)}/>}
+    </PreviewDialog.Content>
+  </PreviewDialog.Portal></PreviewDialog.Root>}</>
 }
 export function VideoRequestSpecs({params}:{params:VideoParameters}){
   return <p className="queue-summary"><strong>视频请求参数</strong><br/>

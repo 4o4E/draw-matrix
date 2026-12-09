@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button'
 import { axisName, type Asset, type AssetKind } from './matrix'
 import { defaultActionInstruction } from '../../server/composition.mjs'
 import {imageFormat} from '../../server/image-format.mjs'
+import {thumb} from './thumb'
 
 import { imageTypes, actionTypes, parseTags, TagField } from './library-tools'
 
@@ -112,7 +113,7 @@ export function AssetForm({ axis, asset, knownTags, initialTag, instruction, sav
           <kbd className="paste-key">Ctrl / ⌘ + V</kbd>
           <input ref={picker} id="ref-files" hidden type="file" accept={formats} multiple disabled={saving} aria-invalid={!!error} onChange={e=>{append(Array.from(e.target.files ?? []));setError('');e.target.value=''}}/>
         </div>
-        {!!refs.length && <div className="form-thumbs">{refs.map((src,i)=><div className="relative" key={i}><img alt={`参考图 ${i+1}`} src={src}/><button className="absolute top-0 right-0 rounded-full bg-background" type="button" aria-label={`移除参考图 ${i+1}`} onClick={()=>setRefs(refs.filter((_,j)=>j!==i))}><X size={14}/></button></div>)}</div>}{error && <FieldError>{error}</FieldError>}</Field>
+        {!!refs.length && <div className="form-thumbs">{refs.map((src,i)=><div className="relative" key={i}><img alt={`参考图 ${i+1}`} src={thumb(src)} loading="lazy"/><button className="absolute top-0 right-0 rounded-full bg-background" type="button" aria-label={`移除参考图 ${i+1}`} onClick={()=>setRefs(refs.filter((_,j)=>j!==i))}><X size={14}/></button></div>)}</div>}{error && <FieldError>{error}</FieldError>}</Field>
       <Field><FieldLabel htmlFor="asset-name">{noun}名称{style?'':'（选填）'}</FieldLabel><Input autoComplete="off" id="asset-name" required={style} value={name} onChange={e=>setName(e.target.value)}/></Field>
       {action && <TagField value={tags} change={setTags} known={knownTags}/>}
       {!action && <Field><FieldLabel htmlFor="asset-prompt">{noun}提示词</FieldLabel><Textarea id="asset-prompt" value={promptDraft??''} onChange={e=>setPromptDraft(e.target.value)} placeholder={style?'画风说明，或含 {{画风图1}} 等编号图片的完整模板':'可选，描述角色外形特征'}/></Field>}

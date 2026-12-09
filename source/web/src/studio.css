@@ -42,6 +42,7 @@
 }
 table {width:calc(var(--axis-width) + var(--columns) * var(--cell-width));table-layout:fixed;border-collapse:separate;border-spacing:0}
 .axis-col {width:var(--axis-width)} .cell-col {width:var(--cell-width)}
+.row-spacer>td:first-child {position:static;border:0;padding:0}
 th,td {border-right:1px solid var(--line);border-bottom:1px solid var(--line);text-align:left}
 thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:first-child {position:sticky;left:0;z-index:1;background:var(--background)} thead tr>:first-child {z-index:3;background:var(--secondary)}
 .origin {padding:0;height:calc(var(--axis-photo) + 80px)}
@@ -95,7 +96,8 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 .queue-summary,.queue-empty,.queue-page li small {color:var(--muted);font-size:13px}.queue-page ol {max-width:800px}.queue-page li {padding:10px 0;display:grid;grid-template-columns:4em minmax(0,1fr) auto;gap:10px;border-top:1px solid var(--line);align-items:center;font-size:14px;overflow-wrap:anywhere}
 .job-tag {padding:2px 7px;border-radius:5px;background:var(--secondary);font-size:12px}.job-tag[data-status=running] {color:var(--primary);background:var(--accent)}.job-tag[data-status=failed] {color:var(--danger)}
 .job-entry {display:flex;align-items:center;justify-content:space-between;gap:6px}.job-context[data-slot=dialog-content] {max-height:86dvh;grid-template-rows:auto minmax(0,1fr);overflow:hidden}.job-context-scroll {display:grid;gap:1rem;min-height:0;overflow:auto;overscroll-behavior:contain;touch-action:pan-y}
-.context-input {min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6}.context-input a {display:inline-block;max-width:100%;margin:2px;vertical-align:middle}.context-input img {display:block;max-width:min(92px,100%);max-height:92px;object-fit:contain}
+.context-input {min-width:0;white-space:pre-wrap;overflow-wrap:anywhere;font-size:14px;line-height:1.6}.context-input button {display:inline-block;max-width:100%;margin:2px;vertical-align:middle;cursor:zoom-in}.context-input img {display:block;max-width:min(92px,100%);max-height:92px;object-fit:contain}
+.reference-preview-shell {position:fixed;inset:0;z-index:10001;background:var(--background)}
 .login-page {min-height:100dvh;display:grid;place-items:center;padding:16px}
 .login-page form {display:grid;gap:20px;width:min(100%,320px)}
 @media(max-width:700px), (pointer:coarse) and (max-height:520px) and (max-width:1000px) {

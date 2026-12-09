@@ -5,13 +5,14 @@ import { DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/co
 import { Textarea } from '@/components/ui/textarea'
 import { compileTemplate, defaultActionInstruction, initialTemplate, usesVideo, videoModes, videoParameters, type VideoMode } from '../../server/composition.mjs'
 import { RequestParts, VideoRequestSpecs } from './request-context'
+import {thumb} from './thumb'
 import type { Asset, Pair } from './matrix'
 
 export type GenerationInput={roleId:string;actionId:string;template:string;images:string[];styleId?:string;styleName?:string;videoMode?:VideoMode}
 function Reference({title,asset,prompt,insert}:{title:string;asset:Asset;prompt:string;insert:(text:string)=>void}){
   const [message,setMessage]=useState('')
   return <section className="reference-group"><h3>{title}</h3>{prompt && <><div className="prompt-source"><span>{title}提示词</span><Button type="button" size="icon-xs" variant="ghost" aria-label={`复制${title}提示词`} onClick={async()=>{try{await navigator.clipboard.writeText(prompt);setMessage('已复制')}catch{setMessage('请选中文字复制')}}}><Copy/></Button><small role="status">{message}</small></div><p className="select-text">{prompt}</p></>}
-    <div className="reference-tiles">{asset.refs.map((src,i)=>{const label=`${title}图${i+1}`;return <button key={i} type="button" aria-label={`插入${label}`} title={`插入 {{${label}}}`} onClick={()=>insert(`{{${label}}}`)}><img src={src} alt=""/><span>{label}</span></button>})}</div></section>
+    <div className="reference-tiles">{asset.refs.map((src,i)=>{const label=`${title}图${i+1}`;return <button key={i} type="button" aria-label={`插入${label}`} title={`插入 {{${label}}}`} onClick={()=>insert(`{{${label}}}`)}><img src={thumb(src)} alt="" loading="lazy"/><span>{label}</span></button>})}</div></section>
 }
 export type RetrySeed={id:number;template?:string;styleId?:string;videoMode?:VideoMode}
 export function GenerationSettings({pairs,title,styles,instruction,labels,busy,error,submit,close,seed,videoModesEnabled}:{pairs:Pair[];title:string;styles:Asset[];instruction:string;labels:ReadonlyMap<string,string>;busy:boolean;error:string;submit:(inputs:GenerationInput[])=>void;close:()=>void;seed?:RetrySeed;videoModesEnabled:boolean}){

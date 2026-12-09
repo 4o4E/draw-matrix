@@ -10,6 +10,7 @@ import {arkClient,supportsVideoMode,videoPrompt} from './seedance.mjs'
 import {isGif,mp4Of,editMp4Of,editVideoSources,prepareGif,previewGif,probe} from './video-media.mjs'
 import { compileTemplate, initialTemplate, usesVideo, videoModes, videoParameters } from './composition.mjs'
 import { protect } from './access.mjs'
+import {registerThumbnails} from './thumbnails.mjs'
 
 import {invalid,registerHttpErrors,errorDetails} from './http-errors.mjs'
 
@@ -156,6 +157,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   }
   app.register(serveStatic,{root:dist,index:'index.html',cacheControl:false})
   app.register(serveStatic,{root:media,prefix:'/media/',decorateReply:false,index:false,cacheControl:false})
+  const discardThumb=registerThumbnails(app,directory,media)
   app.get('/api/health',async()=>({service:'draw-matrix',login:'required'}))
   app.put('/api/prompt',async req=>{
     const text=req.body?.instruction
@@ -189,7 +191,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   async function convertRefs(created){
     for(const file of created.filter(isGif)){created.push(mp4Of(file));await prepareGif(join(media,file))}
   }
-  function discard(files){for(const file of files)rmSync(join(media,file),{force:true})}
+  function discard(files){for(const file of files){rmSync(join(media,file),{force:true});discardThumb(file)}}
   function saveAsset(id,axis,name,prompt,refs,tags) {
     transaction(()=>{
       save.run(id,axis,name||null,prompt,JSON.stringify(refs))

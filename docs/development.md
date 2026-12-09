@@ -17,7 +17,7 @@
 ## 验证改动
 
 - 环境：Node.js 22.20+；首次安装 `npm ci --prefix source/server` 和 `npm ci --prefix source/web`。视频相关测试需 `ffmpeg`（含 `libx264`）及 `ffprobe` 在 PATH。
-- 需要前端热更新时，先准备隔离后端，再运行 `npm --prefix source/web run dev`。Vite 在 `127.0.0.1:4199`，默认把 `/api`、`/media` 代理到 `127.0.0.1:4198`；若 4198 是实际图库，使用临时端口提供构建后的页面做验收。
+- 需要前端热更新时，先准备隔离后端，再运行 `npm --prefix source/web run dev`。Vite 在 `127.0.0.1:4199`，默认把 `/api`、`/media` 和 `/thumb` 代理到 `127.0.0.1:4198`；若 4198 是实际图库，使用临时端口提供构建后的页面做验收。
 - 前端：`npm --prefix source/web run build` 做类型检查及生产构建。交互改动还需打开实际页面。桌面验证滚轮、按钮及预览；移动端验证单列选择、触摸滑动和长上下文滚到底，不只缩放桌面窗口。
 - 后端：从根目录运行相关用例，例如 `node --test --test-name-pattern="Seedance|Flash 显式" source/server/matrix.test.mjs`。[测试夹具](../source/server/matrix.test.mjs) 用临时 SQLite、独立媒体目录及注入的上游请求。浏览器验收也用 `createApp` 的 `directory`、`dist`、`loginToken` 和独立端口，不碰实际图库或产生费用。
 - 缓存：同一 `LOGIN_TOKEN` 派生稳定的浏览器凭据，不设服务端会话。媒体地址不变，成功响应按 Cookie 私有缓存 7 天，表格和队列实时读取。验收跨重启缓存时保留浏览器和地址、换服务进程，看图片实际网络传输量，而不是看页面是否重新渲染。

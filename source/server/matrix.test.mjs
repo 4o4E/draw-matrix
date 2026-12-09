@@ -435,6 +435,25 @@ test('宽高各自默认 1536；无效配置不入队，缩图失败不发送也
 
 const motion=Buffer.from('R0lGODlhDAAMAIEAAP8AAAAAAAAAAAAAACH/C05FVFNDQVBFMi4wAwEAAAAh+QQAFAAAACwAAAAADAAMAAAIFgABCBxIsKDBgwgTKlzIsKHDhxARBgQAIfkEAR4AAQAsAAAAAAwADACBAAD/AAAAAAAAAAAACBYAAQgcSLCgwYMIEypcyLChw4cQEQYEADs=','base64')
 const motionRef='data:image/gif;base64,'+motion.toString('base64')
+test('缩略图按需生成且需登录，限长边保留透明和动画，不改原文件；删除后回收缓存',async t=>{
+  const f=await fixture(t),id=randomUUID(),wide=execFileSync('ffmpeg',['-v','error','-f','lavfi','-i','color=red@0.25:s=640x320,format=rgba','-frames:v','1','-c:v','png','-f','image2pipe','pipe:1'])
+  const {actions}=await f.put('action',id,{refs:['data:image/png;base64,'+wide.toString('base64'),motionRef]})
+  const [still,gif]=actions[0].refs,urls=[still,gif].map(src=>src.replace('/media/','/thumb/v1/'))
+  assert.equal((await f.call('GET',urls[0],undefined,{cookie:''})).statusCode,401)
+  const [a,b,animated]=await Promise.all([urls[0],urls[0],urls[1]].map(url=>f.call('GET',url)))
+  assert.equal(a.statusCode,200,a.body);assert.equal(a.headers['content-type'],'image/webp');assert.deepEqual(a.rawPayload,b.rawPayload)
+  assert.equal(a.headers.vary,'Cookie');assert.match(a.headers['cache-control'],/private.*immutable/)
+  const probe=bytes=>JSON.parse(execFileSync('ffprobe',['-v','error','-count_frames','-show_entries','stream=width,height,pix_fmt,nb_read_frames','-of','json','pipe:0'],{input:bytes})).streams[0]
+  const image=probe(a.rawPayload);assert.deepEqual([image.width,image.height],[360,180]);assert.match(image.pix_fmt,/a/)
+  assert.equal(animated.headers['content-type'],'image/gif');assert.equal(probe(animated.rawPayload).nb_read_frames,probe(motion).nb_read_frames)
+  assert.deepEqual((await f.call('GET',still)).rawPayload,wide);assert.deepEqual((await f.call('GET',gif)).rawPayload,motion)
+  await f.restart();assert.equal((await f.call('GET',urls[0],undefined,{'if-none-match':a.headers.etag})).statusCode,304)
+  await f.call('DELETE',`/api/assets/action/${id}`,{pictureCount:0})
+  for(const [i,src] of [still,gif].entries()){
+    assert.equal((await f.call('GET',urls[i])).statusCode,404)
+    assert.equal(existsSync(join(f.directory,'thumbs-v1',basename(src)+(i?'.gif':'.webp'))),false)
+  }
+})
 test('Seedance 按实际 GIF 引用选路：本地转码、托管 MP4、多模态模板、断线续查与双文件清理',async t=>{
   const tasks='https://ark.test/api/v3/contents/generations/tasks',signed='https://files.test/temporary?signature=private',out='https://cdn.test/result.mp4'
   const videoEnv={SEEDANCE_API_KEY:'video-test-key',SEEDANCE_MODEL:'ep-fixture',SEEDANCE_PROFILE:'2.5',SEEDANCE_BASE_URL:'https://ark.test/api/v3'}
