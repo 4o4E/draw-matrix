@@ -137,6 +137,38 @@ test('上游鉴权失败、提前断流、图片无效时不写入成图也不�
   }
 })
 
+test('缺图诊断把上游响应与流结束情况带到任务和日志，不回显输入或图片',async t=>{
+  const lines=[],f=await fixture(t,{logStream:{write:line=>lines.push(JSON.parse(line))}});f.token()
+  const roleId=randomUUID(),actionId=randomUUID(),prompt='仅用于本次请求的私有文字'
+  await f.put('role',roleId,{refs:[ref]});await f.put('action',actionId,{refs:[],prompt})
+  const headers={'x-request-id':'req-trace'},start={type:'response.created',response:{id:'resp-trace',status:'in_progress'}}
+  const refused={type:'message',content:[{type:'refusal',refusal:`请重新选择参考图 ${prompt} https://files.example/signed?secret=abc Bearer unit-test-only ${ref}`}]}
+  const cases=[
+    [()=>Response.json({id:'resp-trace',status:'completed',output:[refused]},{headers}),[/已完成，但没有图片/,/HTTP 200 application\/json/,/resp-trace/,/req-trace/,/输出类型=message/,/拒绝原因：请重新选择参考图/]],
+    [()=>sse(start,{type:'response.output_item.done',item}),[/未收到 response.completed/,/resp-trace/,/最后事件=response.output_item.done/,/\[DONE\]=有/,/输出类型=image_generation_call/,/图片结果=已收到/]],
+    [()=>sse(start,{type:'response.output_text.delta',delta:prompt.slice(0,6)},{type:'response.output_text.delta',delta:' unit-test-on'}),[/未收到 response.completed/,/最后事件=response.output_text.delta/,/SSE 事件数=3/]],
+    [()=>sse(start,{type:'response.output_text.done',text:`工具没有输出图片 ${prompt} ${ref}`}),[/返回文字：工具没有输出图片/,/未收到 response.completed/]],
+    [()=>sse(start,{type:'response.refusal.delta',delta:prompt.slice(0,6)}),[/未收到 response.completed/,/最后事件=response.refusal.delta/]],
+    [()=>sse(start,{type:'response.output_item.added',item:{type:'message',content:[{type:'refusal',refusal:prompt.slice(0,6)}]}}),[/输出类型=message/,/最后事件=response.output_item.added/]],
+    [()=>Response.json({status:'completed',output:[{type:'message',role:'user',content:[{type:'output_text',text:'private-upstream'}]}]},{headers:{'x-oneapi-request-id':'unit-test-only',...headers}}),[/已完成，但没有图片/,/req-trace/]],
+    [()=>sse({type:'response.completed',response:{status:'completed',output:[{type:'image_generation_call',status:'failed',error:{code:'tool_busy',message:'renderer unavailable'},result:''}]}}),[/已完成，但没有图片/,/图片状态=failed/,/图片结果=无/,/tool_busy/,/renderer unavailable/]],
+    [()=>Response.json({choices:[{message:{content:'private-upstream'}}]}),[/响应结构=choices/,/响应状态不是 completed/]],
+    [()=>{let sent=false;return new Response(new ReadableStream({pull(c){if(sent)c.error(Object.assign(new Error('private-upstream'),{code:'ECONNRESET'}));else{sent=true;c.enqueue(new TextEncoder().encode(`data: ${JSON.stringify(start)}\n\n`))}}}),{headers:{'content-type':'text/event-stream',...headers}})},[/读取响应中断/,/ECONNRESET/,/req-trace/,/resp-trace/]],
+    [()=>new Response('data: '+JSON.stringify(start)+'\n\ndata: {private-upstream\n\n',{headers:{'Content-Type':'text/event-stream',...headers}}),[/SSE 事件数据不是有效 JSON/,/resp-trace/,/req-trace/]],
+    [()=>new Response('<html>private-upstream</html>',{headers:{'Content-Type':'text/html',...headers}}),[/响应体不是有效 JSON/,/HTTP 200 text\/html/,/req-trace/]],
+    [()=>Response.json({status:'completed',output:[{...item,result:'bm90IGltYWdl'}]}),[/不是可识别的图片/,/解码后 9 字节/]],
+    [()=>new Response(null,{status:204,headers}),[/空响应体/,/HTTP 204/,/req-trace/]]
+  ]
+  for(const [reply,patterns] of cases){
+    f.respond(reply);await f.post([{roleId,actionId}]);const state=await f.idle(),job=state.jobs[0],log=lines.at(-1)
+    assert.deepEqual(state.pictures,[]);assert.equal(log.msg,'generation.failed');assert.equal(log.jobId,job.id);assert.equal(log.reason,job.error)
+    for(const pattern of patterns)assert.match(job.error,pattern)
+    assert.doesNotMatch(job.error,/仅用于本次|signed|files\.example|unit-test-on|private-upstream|data:image|iVBOR|bm90IGlt/)
+  }
+  assert.equal(f.calls.length,cases.length)
+  f.respond(()=>Response.json({status:'completed',output:[item]}));await f.post([{roleId,actionId}]);assert.equal((await f.idle()).pictures.length,1)
+})
+
 test('重启只发送未执行的已提交任务，运行中断的组合不重发',async t=>{
   const f=await fixture(t);f.token();const r=randomUUID(),a=randomUUID(),b=randomUUID();const saved=await f.put('role',r,{name:'R',refs:[ref]});for(const id of [a,b])await f.put('action',id,{prompt:'站立',refs:[]})
   await f.restart(()=>{const db=new DatabaseSync(join(f.directory,'matrix.sqlite'));const ins=db.prepare('INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,?,?)');const input=JSON.stringify({role:saved.roles[0],action:{prompt:'站立',refs:[]}});ins.run(r,a,'running',input);ins.run(r,b,'queued',input);db.close()})

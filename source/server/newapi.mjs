@@ -61,19 +61,22 @@ export async function errorEnvelope(response){
   return {}
 }
 
+function redact(detail,key,parts){
+  const hideKey=s=>key?s.replaceAll(key,'[已隐藏]'):s
+  detail=hideKey(detail)
+  for(const part of parts)if(part.type==='input_text')for(const line of part.text.split('\n'))if(line.trim())detail=detail.replaceAll(hideKey(line),'[输入文字]')
+  return detail.replace(/data:[^\s"'<>]+/gi,'[图片数据]').replace(/https?:\/\/[^\s"'<>]+/gi,'[URL]')
+    .replace(/\bBearer\s+[^\s,;"']+|\bsk-[\w-]+/gi,'[凭据]').replace(/((?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?)[^\s,;"']+/gi,'$1[已隐藏]')
+    .replace(/[A-Za-z0-9+/=]{100,}/g,'[长数据]').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e]+/g,' ').trim()
+}
 export function gatewayError(response,data,summary,key,parts){
   const error=data?.response?.error??data?.error??data
   const message=typeof error==='string'?error:error?.message??data?.response?.incomplete_details?.reason??data?.incomplete_details?.reason
-  const id=response.headers.get('x-oneapi-request-id')||response.headers.get('x-request-id')||data?.request_id||error?.request_id
-  const fields=[message,typeof error?.code==='string'&&`code=${error.code}`,typeof error?.param==='string'&&`param=${error.param}`,typeof error?.type==='string'&&error.type!==data.type&&`type=${error.type}`].filter(v=>typeof v==='string'&&v)
-  let detail=fields.join(' · ')
-  if(key)detail=detail.replaceAll(key,'[已隐藏]')
-  for(const part of parts)if(part.type==='input_text')for(const line of part.text.split('\n'))if(line.trim())detail=detail.replaceAll(line,'[输入文字]')
-  detail=detail.replace(/data:[^\s"'<>]+/gi,'[图片数据]').replace(/https?:\/\/[^\s"'<>]+/gi,'[URL]')
-    .replace(/\bBearer\s+[^\s,;"']+|\bsk-[\w-]+/gi,'[凭据]').replace(/((?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?)[^\s,;"']+/gi,'$1[已隐藏]')
-    .replace(/[A-Za-z0-9+/=]{100,}/g,'[长数据]').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e]+/g,' ').trim()
+  const ids=[response.headers.get('x-oneapi-request-id'),response.headers.get('x-request-id'),data?.request_id,error?.request_id]
+  const fields=[typeof message==='string'&&message.length>8192?'（省略过长的上游错误正文）':message,typeof error?.code==='string'&&`code=${error.code}`,typeof error?.param==='string'&&`param=${error.param}`,typeof error?.type==='string'&&error.type!==data.type&&`type=${error.type}`].filter(v=>typeof v==='string'&&v)
+  const detail=redact(fields.join(' · '),key,parts)
   // 请求号单独保留，长错误正文不能挤掉定位所需的关联信息。
-  const requestId=typeof id==='string' && /^[\w.:-]{1,128}$/.test(id) && !id.includes(key) && !/^sk-/i.test(id)?id:null
+  const requestId=ids.find(id=>typeof id==='string'&&/^[\w.:-]{1,128}$/.test(id)&&redact(id,key,parts)===id)
   const hint=/patches.*exceeding the limit/i.test(detail)?'请缩小输入图片的像素尺寸后再生成。':''
   return new Error([summary,detail.slice(0,640),hint,requestId&&`请求 ID：${requestId}`].filter(Boolean).join('；'))
 }
@@ -94,24 +97,81 @@ export async function generateImage(parts, media, config, request=fetch) {
     const hint={401:'令牌无效',403:'令牌无渠道或模型权限',429:'额度或频率受限',503:'没有可用渠道'}[response.status]
     throw gatewayError(response,data,`New API HTTP ${response.status}${hint?'：'+hint:''}`,config.key,parts)
   }
-  let result, completed=false
-  const output = item=>{if (item?.type==='image_generation_call' && item.result) result=item.result}
-  if (response.headers.get('content-type')?.includes('text/event-stream')) {
-    const stream=response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream())
-    for await (const {data} of stream) {
-      if (!data || data==='[DONE]') continue
-      const event=JSON.parse(data)
-      if (['error','response.failed','response.incomplete'].includes(event.type)) throw gatewayError(response,event,`New API 生成失败（${event.type}）`,config.key,parts)
-      if (event.type==='response.output_item.done') output(event.item)
-      if (event.type==='response.completed') { completed=true; event.response?.output?.forEach(output) }
-    }
-  } else {
-    const data=await response.json(); completed=data.status==='completed'
-    if(data.error || data.status==='failed' || data.status==='incomplete')throw gatewayError(response,data,'New API 生成失败或未完成',config.key,parts)
-    data.output?.forEach(output)
+  return readImageResponse(response,config.key,parts)
+}
+
+async function readImageResponse(response,key,parts){
+  const tag=value=>typeof value==='string'&&/^[\w./:+-]{1,128}$/.test(value)?value:undefined
+  const mime=tag(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()),sse=mime==='text/event-stream'
+  const types=new Set()
+  let result,completed=false,last,eventCount=0,doneMarker=false,status,responseId,requestId,imageStatus,text,refusal,errorData,toolError,problem,shape
+  // delta 可能停在凭据或输入文字中间；失败详情只摘录模型已完成的文本，不保存流片段。
+  function rememberText(type,value){
+    if((type!=='refusal'&&type!=='output_text')||typeof value!=='string'||!value)return
+    const excerpt=value.length<=8192?value:`（${value.length} 字符，省略长正文）`
+    if(type==='refusal')refusal=excerpt
+    else if(type==='output_text')text=excerpt
   }
-  if (!completed || !result) throw new Error('New API 未返回完整图片；未自动重试。')
+  function output(item,final){
+    const type=tag(item?.type)
+    if(type&&types.size<8)types.add(type)
+    if(type==='image_generation_call'){
+      imageStatus=tag(item.status)??imageStatus
+      if(item.error)toolError=item.error
+      if(final&&typeof item.result==='string'&&item.result)result=item.result
+    }else if(final&&type==='message'&&(!item.role||item.role==='assistant')&&(!item.status||item.status==='completed')&&Array.isArray(item.content)){
+      for(const part of item.content)rememberText(part?.type,part?.type==='refusal'?part.refusal:part?.text)
+    }
+  }
+  function envelope(data){
+    status=tag(data?.status)??status;responseId=tag(data?.id)??responseId;requestId=tag(data?.request_id)??requestId
+    if(data?.error||status==='failed'||status==='incomplete'){problem='生成失败或未完成';errorData=data}
+  }
+  function failure(why){
+    const meta=[`HTTP ${response.status} ${mime??'未知格式'}`,responseId&&`响应 ID：${responseId}`,status&&`status=${status}`,
+      sse&&`SSE 事件数=${eventCount}，最后事件=${last??'无'}，[DONE]=${doneMarker?'有':'未读到'}`,shape&&`响应结构=${shape}`,
+      `输出类型=${[...types].join(',')||'无'}`,imageStatus&&`图片状态=${imageStatus}`,`图片结果=${result?'已收到':'无'}`].filter(Boolean).join('；')
+    const excerpt=refusal??text
+    const summary=[`New API ${why}`,redact(meta,key,parts),excerpt&&`${refusal?'拒绝原因':'返回文字'}：${redact(excerpt,key,parts).slice(0,320)}`,'未自动重试。'].filter(Boolean).join('；')
+    return gatewayError(response,{...errorData,error:errorData?.error??toolError,request_id:requestId??errorData?.request_id},summary,key,parts)
+  }
+  try{
+    if(!response.body)problem='返回空响应体'
+    else if(sse){
+      const stream=response.body.pipeThrough(new TextDecoderStream()).pipeThrough(new EventSourceParserStream())
+      for await(const packet of stream){
+        if(packet.data==='[DONE]'){doneMarker=true;continue}
+        if(!packet.data)continue
+        eventCount++
+        const event=JSON.parse(packet.data)
+        last=tag(event?.type)??tag(packet.event)??'未知'
+        envelope(event?.response)
+        requestId=tag(event?.request_id)??requestId
+        if(Array.isArray(event?.response?.output))for(const item of event.response.output)output(item,last==='response.completed')
+        if(problem||['error','response.failed','response.incomplete'].includes(last)){problem=`生成失败（${redact(last,key,parts)}）`;errorData=event;break}
+        if(last==='response.output_item.added'||last==='response.output_item.done')output(event.item,last==='response.output_item.done')
+        if(last==='response.output_text.done')rememberText('output_text',event.text)
+        if(last==='response.refusal.done')rememberText('refusal',event.refusal)
+        if(last==='response.completed')completed=true
+      }
+    }else{
+      const data=await response.json()
+      envelope(data);completed=status==='completed'
+      if(!Array.isArray(data?.output)){
+        const known=['error','status','data','choices','object','output','message','detail'].filter(k=>Object.hasOwn(data??{},k))
+        shape=Array.isArray(data)?'数组':known.join(',')||'无已知 Responses 字段'
+      }
+      if(Array.isArray(data?.output))for(const item of data.output)output(item,true)
+    }
+  }catch(e){
+    if(e instanceof SyntaxError)throw failure(sse?'SSE 事件数据不是有效 JSON':'响应体不是有效 JSON')
+    const code=tag(e.cause?.code??e.code)
+    throw failure(e.name==='TimeoutError'?'读取响应超时':`读取响应中断${code?'（'+redact(code,key,parts)+'）':''}`)
+  }
+  if(problem)throw failure(problem)
+  if(!completed)throw failure(`未返回完整图片：${sse?'未收到 response.completed':'响应状态不是 completed'}`)
+  if(!result)throw failure('未返回完整图片：响应已完成，但没有图片结果')
   const bytes=Buffer.from(result,'base64'),format=imageFormat(bytes)
-  if (!format||format==='gif') throw new Error('New API 返回的结果不是可识别的图片。')
+  if(!format||format==='gif')throw failure(`返回的结果不是可识别的图片（解码后 ${bytes.length} 字节）`)
   return {bytes,format}
 }
