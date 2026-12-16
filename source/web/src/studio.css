@@ -47,7 +47,10 @@ th,td {border-right:1px solid var(--line);border-bottom:1px solid var(--line);te
 thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:first-child {position:sticky;left:0;z-index:1;background:var(--background)} thead tr>:first-child {z-index:3;background:var(--secondary)}
 .origin {padding:0;height:calc(var(--axis-photo) + 80px)}
 .corner {position:absolute;inset:0;background:linear-gradient(to top right,transparent calc(50% - .55px),var(--line) 50%,transparent calc(50% + .55px));font-size:13px;letter-spacing:.04em;font-weight:600;color:var(--muted)}
-.corner span {position:absolute}.corner span:first-child {top:20%;right:12%}.corner span:last-child {bottom:20%;left:12%}
+.corner button {position:absolute;display:inline-flex;align-items:center;gap:2px;padding:4px;border-radius:5px}.corner button:first-child {top:12%;right:5%}.corner button:last-child {bottom:12%;left:5%}.corner button:not(:disabled):hover {background:var(--accent);color:var(--primary)}
+.order-list {max-height:48dvh;min-height:0;overflow:auto;overscroll-behavior:contain}.order-row {position:relative;display:flex;align-items:center;gap:4px;background:var(--card);border-bottom:1px solid var(--line)}.order-row[data-selected=true] {background:var(--accent)}
+.order-choice,.order-handle {display:flex;align-items:center;min-height:42px;padding:4px 8px;gap:8px}.order-handle {touch-action:none;cursor:grab}.order-choice {flex:1;text-align:left;min-width:0}.order-choice img {width:36px;height:36px;object-fit:contain}.order-choice span {overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cell-preview-nav {position:fixed;z-index:2;top:max(8px,env(safe-area-inset-top));left:max(8px,env(safe-area-inset-left));display:grid;max-width:min(66vw,360px);border-radius:7px;padding:3px;background:var(--card);color:var(--foreground);text-align:center}.cell-preview-nav span {font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.cell-preview-nav>div {display:flex;justify-content:center}.empty-cell-preview {position:absolute;inset:0;display:grid;place-items:center;color:white;cursor:zoom-out}.picture-viewer:has(.empty-cell-preview) .yarl__toolbar {z-index:1}
 .axis {padding:9px 6px;display:grid;grid-template-columns:minmax(0,1fr);justify-items:center;gap:5px}
 .action-ref {width:100%;height:var(--axis-photo);display:grid;place-items:center;color:var(--muted)}
 .action-ref img {width:100%;height:100%;min-height:0;object-fit:contain}button.action-ref {cursor:zoom-in}
@@ -76,7 +79,7 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 .cell-error,.cell-status {left:6px;background:var(--secondary)}.cell-error {color:var(--danger)}
 .cell-status[data-status=running] {background:var(--accent);color:var(--primary)}
 .picture-count {right:6px;min-width:21px;text-align:center;background:var(--primary);color:var(--on-primary)}
-.picture-count,.cell-status {pointer-events:none}
+.picture-count {pointer-events:none}
 .cell-tools>button:first-child {margin-right:auto}
 .cell-tools .copy-error {position:absolute;bottom:45px;left:4px;right:4px;background:var(--card);padding:4px}
 .copy-error { font-size:12px; color:var(--color-destructive); } .delete-preview {width:100%; max-height:32vh; object-fit:contain;}
@@ -102,7 +105,8 @@ thead th {position:sticky;top:0;z-index:2;background:var(--background)} tr>:firs
 .login-page form {display:grid;gap:20px;width:min(100%,320px)}
 @media(max-width:700px), (pointer:coarse) and (max-height:520px) and (max-width:1000px) {
   .studio {flex-direction:column;--axis-width:clamp(84px,26vw,132px);--axis-photo:clamp(84px,26vw,116px);padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left)}
-  .sheet {grid-template-columns:minmax(0,1fr)}.viewport table {width:100%}.cell-col {width:auto}
+  .sheet {grid-template-columns:minmax(0,1fr)}.viewport {touch-action:pan-y pinch-zoom}.viewport table {width:100%}.cell-col {width:auto}
+  .cell-preview-nav button {width:40px;height:40px}
   .role-refs:has(>:nth-child(2)) {display:flex;flex-wrap:wrap;align-content:flex-start;justify-content:center;--ref-height:var(--axis-photo)}
   .role-refs:has(>:nth-child(3)) {--ref-height:calc((var(--axis-photo) - 4px)/2)}
   .role-refs:has(>:nth-child(2)) button {flex:none;height:var(--ref-height);max-width:calc((100% - 4px)/2)}

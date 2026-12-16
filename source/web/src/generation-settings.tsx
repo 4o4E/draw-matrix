@@ -15,7 +15,7 @@ function Reference({title,asset,prompt,insert}:{title:string;asset:Asset;prompt:
     <div className="reference-tiles">{asset.refs.map((src,i)=>{const label=`${title}图${i+1}`;return <button key={i} type="button" aria-label={`插入${label}`} title={`插入 {{${label}}}`} onClick={()=>insert(`{{${label}}}`)}><img src={thumb(src)} alt="" loading="lazy"/><span>{label}</span></button>})}</div></section>
 }
 export type RetrySeed={id:number;template?:string;styleId?:string;videoMode?:VideoMode}
-export function GenerationSettings({pairs,title,styles,instruction,labels,busy,error,submit,close,seed,videoModesEnabled}:{pairs:Pair[];title:string;styles:Asset[];instruction:string;labels:ReadonlyMap<string,string>;busy:boolean;error:string;submit:(inputs:GenerationInput[])=>void;close:()=>void;seed?:RetrySeed;videoModesEnabled:boolean}){
+export function GenerationSettings({pairs,title,styles,instruction,labels,busy,error,submit,close,seed,videoModesEnabled,append}:{append?:boolean;pairs:Pair[];title:string;styles:Asset[];instruction:string;labels:ReadonlyMap<string,string>;busy:boolean;error:string;submit:(inputs:GenerationInput[])=>void;close:()=>void;seed?:RetrySeed;videoModesEnabled:boolean}){
   const [index,setIndex]=useState(0),[style,setStyle]=useState<Asset|undefined>(()=>styles.find(s=>s.id===seed?.styleId)),[drafts,setDrafts]=useState<Partial<Record<number,string>>>(()=>seed?.template!==undefined?{0:seed.template}:{}),[problem,setProblem]=useState('')
   const [modes,setModes]=useState<Partial<Record<number,VideoMode>>>(()=>seed?.videoMode?{0:seed.videoMode}:{})
   const editor=useRef<HTMLTextAreaElement>(null),caret=useRef<number|null>(null)
@@ -46,5 +46,5 @@ export function GenerationSettings({pairs,title,styles,instruction,labels,busy,e
       {pairs.length>1 && <Button variant="outline" size="sm" onClick={()=>{setDrafts(Object.fromEntries(pairs.map((_,i)=>[i,template])));setProblem('')}}>将当前模板应用到整批</Button>}
       <h3>发送预览</h3>{invalid?<p role="alert" className="job-error">{invalid}</p>:preview && <RequestParts {...preview}/>}</div>
       <aside aria-label="参考素材" className="composer-references"><Reference key={role.id} title="角色" asset={role} prompt={role.prompt} insert={insert}/><Reference key={action.id} title="动作" asset={action} prompt={action.prompt||defaultActionInstruction(instruction,action.refs)} insert={insert}/>{style && <Reference key={style.id} title="画风" asset={style} prompt={style.prompt} insert={insert}/>}</aside></div>
-    {(error||problem) && <p role="alert" className="job-error">{error||problem}</p>}<DialogFooter><Button variant="outline" disabled={busy} onClick={close}>取消</Button><Button disabled={busy||!!invalid} onClick={confirm}>确认生成 {pairs.length} 张</Button></DialogFooter></>
+    {(error||problem) && <p role="alert" className="job-error">{error||problem}</p>}<DialogFooter><Button variant="outline" disabled={busy} onClick={close}>取消</Button><Button disabled={busy||!!invalid} onClick={confirm}>确认{append?'追加':'生成'} {pairs.length} 张</Button></DialogFooter></>
 }

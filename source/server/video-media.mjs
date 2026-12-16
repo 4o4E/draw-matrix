@@ -8,8 +8,8 @@ export const mp4Of=path=>path.slice(0,-4)+'.mp4'
 export const editMp4Of=src=>src.slice(0,-4)+'-4s.mp4'
 export const isGif=path=>path.endsWith('.gif')
 
-async function tool(binary,args){
-  try{return (await exec(binary,['-v','error',...args],{windowsHide:true,timeout:120_000,maxBuffer:64*1024})).stdout}
+async function tool(binary,args,signal){
+  try{return (await exec(binary,['-v','error',...args],{windowsHide:true,timeout:120_000,maxBuffer:64*1024,signal})).stdout}
   catch(e){if(e.code==='ENOENT')throw bad(`请安装 ${binary} 并加入服务的 PATH。`,503);throw bad(`视频处理失败（${binary}）：文件损坏、格式不受支持或转换超时。`)}
 }
 export async function probe(file,format){
@@ -49,10 +49,11 @@ export async function editVideoSources(media,content){
   }
   return sources
 }
-export function previewGif(video,gif){return serialized(async()=>{
+export function previewGif(video,gif,signal){return serialized(async()=>{
+  signal?.throwIfAborted()
   const info=await probe(video,'mov'),end=Math.max(1,Math.round(info.seconds*100))
   // GIF 的时间单位是 10 ms。按原时间戳取整，只丢弃落在同一刻度上的帧，不把低帧率或变帧率视频补成 100 fps。
   const filter=`setpts=PTS-STARTPTS,settb=1/100,select='lt(pts,${end})*(isnan(prev_selected_pts)+gt(pts,prev_selected_pts))',scale='min(480,iw)':-2,split[a][b];[a]palettegen[p];[b][p]paletteuse`
-  await tool('ffmpeg',['-nostdin','-y','-protocol_whitelist','file,pipe','-f','mov','-i',video,'-an','-filter_complex_threads','1','-filter_complex',filter,'-fps_mode','passthrough','-enc_time_base','1:100','-loop','0','-threads','1',gif])
+  await tool('ffmpeg',['-nostdin','-y','-protocol_whitelist','file,pipe','-f','mov','-i',video,'-an','-filter_complex_threads','1','-filter_complex',filter,'-fps_mode','passthrough','-enc_time_base','1:100','-loop','0','-threads','1',gif],signal)
   return info
 })}

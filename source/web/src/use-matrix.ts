@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Asset, Picture } from './matrix'
 
-export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'failed'|'done'; error:string|null }
+export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'cancelling'|'cancelled'|'failed'|'done'; error:string|null }
+export const isActive=(j:Job)=>j.status==='running'||j.status==='queued'||j.status==='cancelling'
 export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; styles:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string; videoModesEnabled:boolean }
 
 export function useMatrix() {
@@ -15,7 +16,7 @@ export function useMatrix() {
   },[])
   const reload=useCallback(()=>request().then(()=>setError(''),(e:Error)=>setError(e.message)),[request])
   useEffect(()=>{void reload();window.addEventListener('focus',reload);return()=>window.removeEventListener('focus',reload)},[reload])
-  const active=state?.jobs.some(job=>job.status!=='failed')
+  const active=state?.jobs.some(isActive)
   useEffect(()=>{
     if(!active)return
     let stopped=false,timer:number

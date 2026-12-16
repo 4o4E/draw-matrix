@@ -85,10 +85,11 @@ export async function generateImage(parts, media, config, request=fetch) {
   const content=[]
   for(const part of parts){
     if(part.type==='input_text'){content.push(part);continue}
-    const file=basename(part.image_url),bytes=await readFile(join(media,file))
+    const file=basename(part.image_url),bytes=await readFile(join(media,file),{signal:config.signal})
     content.push({type:'input_image',image_url:`data:image/${file.split('.').pop()};base64,${bytes.toString('base64')}`})
   }
-  const response=await request(config.endpoint,{method:'POST',redirect:'error',signal:AbortSignal.timeout(600_000),
+  const timeout=AbortSignal.timeout(600_000)
+  const response=await request(config.endpoint,{method:'POST',redirect:'error',signal:config.signal?AbortSignal.any([timeout,config.signal]):timeout,
     headers:{Authorization:`Bearer ${config.key}`,'Content-Type':'application/json',Accept:'text/event-stream'},
     body:JSON.stringify({model:config.model,store:false,stream:true,input:[{role:'user',content}],
       tools:[{type:'image_generation',model:config.toolModel,output_format:'webp'}],tool_choice:{type:'image_generation'}})})

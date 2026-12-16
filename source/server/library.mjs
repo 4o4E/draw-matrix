@@ -38,9 +38,9 @@ function safeName(text) {
 export function registerExport(app,db,media) {
   const roleName=db.prepare("SELECT coalesce(nullif(a.name,''),'角色 '||(SELECT count(*) FROM assets WHERE axis='role' AND rowid<=a.rowid)) AS name FROM assets a WHERE a.axis='role' AND a.id=?")
   const images=db.prepare(`WITH actions AS (
-    SELECT id,name,row_number() OVER (ORDER BY rowid) AS ordinal FROM assets WHERE axis='action'
+    SELECT id,name,row_number() OVER (ORDER BY rowid) AS originalOrdinal,row_number() OVER (ORDER BY position,rowid) AS ordinal FROM assets WHERE axis='action'
   ), versions AS (
-    SELECT a.ordinal,a.name,p.file,row_number() OVER (PARTITION BY a.id ORDER BY p.rowid) AS version,
+    SELECT a.ordinal,a.originalOrdinal,a.name,p.file,row_number() OVER (PARTITION BY a.id ORDER BY p.rowid) AS version,
       max(p.rowid) OVER (PARTITION BY a.id) AS newest,p.rowid AS seq
     FROM pictures p JOIN actions a ON a.id=p.actionId WHERE p.roleId=? AND
       (? IS NULL OR EXISTS(SELECT 1 FROM action_tags t WHERE t.actionId=a.id AND t.tag=?)) AND
@@ -56,8 +56,8 @@ export function registerExport(app,db,media) {
     const zip=new yazl.ZipFile(),out=zip.outputStream
     let current
     out.once('close',()=>current?.destroy());zip.on('error',error=>out.destroy(error))
-    for(const {ordinal,name,file,version} of rows){
-      const base=String(ordinal).padStart(4,'0')+'-'+(safeName(name||'')||`动作 ${ordinal}`)
+    for(const {ordinal,originalOrdinal,name,file,version} of rows){
+      const base=String(ordinal).padStart(4,'0')+'-'+(safeName(name||'')||`动作 ${originalOrdinal}`)
       for(const entry of isGif(file)?[file,mp4Of(file)]:[file])zip.addReadStreamLazy(`${base}/${String(version).padStart(3,'0')}${extname(entry)}`,{compress:false},cb=>{
         current=createReadStream(join(media,entry));current.on('error',error=>out.destroy(error));cb(null,current)
       })

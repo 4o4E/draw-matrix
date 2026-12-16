@@ -52,22 +52,24 @@ export function PromptEditor({value,preset,save,close}:{value:string;preset:stri
   </form>
 }
 
-const statuses={running:'生成中',queued:'等待中',done:'已完成',failed:'失败'}
-export function JobContext({job,pair,canRetry,retry,adjust,close}:{job:Job;pair:string;canRetry:boolean;retry:()=>Promise<void>;adjust:(context:Context)=>void;close:()=>void}) {
+export const statuses={running:'生成中',queued:'排队中',cancelling:'正在取消',cancelled:'已取消',done:'已完成',failed:'失败'}
+export function JobContext({job,pair,canRetry,retry,adjust,cancel,close}:{job:Job;pair:string;canRetry:boolean;retry:()=>Promise<void>;adjust:(context:Context)=>void;cancel:()=>Promise<void>;close:()=>void}) {
   const [context,setContext]=useState<Context|null>(null),[sending,setSending]=useState(false),[issue,setIssue]=useState('')
   return <Dialog open onOpenChange={open=>{if(!open && !sending)close()}}><DialogContent className="job-context" showCloseButton={!sending}>
     <DialogHeader><DialogTitle>任务 #{job.id} · 上下文</DialogTitle><DialogDescription>{pair} · {statuses[job.status]}</DialogDescription></DialogHeader>
     <div className="job-context-scroll">
     {job.error && <p className="job-error break-words"><strong>失败原因：</strong>{job.error}</p>}
+    {(job.status==='running'||job.status==='queued')&&<div className="flex flex-wrap gap-2"><Button variant="outline" disabled={sending} onClick={async()=>{setSending(true);try{await cancel()}catch(e){setIssue((e as Error).message)}finally{setSending(false)}}}>取消此任务</Button><Button disabled={!context||sending} onClick={()=>context&&adjust(context)}>调整提示词再生成</Button></div>}
     {job.status==='failed' && (canRetry?<div className="grid gap-2"><p className="queue-summary">{context?.resumable?'继续获取原视频只查询已有方舟任务，不重新生成。调整后生成会创建新任务。':'重试会创建新任务，可能再次计费。也可使用当前素材调整后生成。'}</p>
       <div className="flex flex-wrap gap-2"><Button disabled={!context?.exact||sending} onClick={async()=>{setSending(true);setIssue('');try{await retry();close()}catch(e){setIssue(e instanceof Error?e.message:'重试提交失败')}finally{setSending(false)}}}>{sending?'正在提交…':context?.resumable?'继续获取原视频':'按原请求重试'}</Button>
-      <Button variant="outline" disabled={!context||sending} onClick={()=>context && adjust(context)}>调整后生成</Button></div>{issue && <p className="job-error" role="alert">{issue}</p>}</div>:<p className="queue-summary">此格已有更新的任务。</p>)}
+      <Button variant="outline" disabled={!context||sending} onClick={()=>context && adjust(context)}>调整后生成</Button></div></div>:<p className="queue-summary">此格已有更新的任务。</p>)}
+    {issue&&<p className="job-error" role="alert">{issue}</p>}
     <RequestContext jobId={job.id} status={job.status} onLoad={setContext}/>
     </div>
   </DialogContent></Dialog>
 }
 export function QueuePage({state,labels,select}:{state:Matrix;labels:ReadonlyMap<string,string>;select:(job:Job)=>void}) {
-  const running=state.jobs.filter(j=>j.status==='running'),waiting=state.jobs.filter(j=>j.status==='queued')
+  const running=state.jobs.filter(j=>j.status==='running'||j.status==='cancelling'),waiting=state.jobs.filter(j=>j.status==='queued')
   const entries=(jobs:Job[])=>jobs.map(j=><li key={j.id}><small>#{j.id}</small>
     <div><div className="job-pair"><strong>{labels.get(j.roleId)}</strong> / <span>{labels.get(j.actionId)}</span></div>{j.error && <p className="job-error">{j.error}</p>}</div>
     <div className="job-entry"><span className="job-tag" data-status={j.status}>{statuses[j.status]}</span><Button variant="outline" size="sm" aria-label={`查看任务 #${j.id} 的上下文`} onClick={()=>select(j)}>{j.status==='failed'?'详情 / 重试':'上下文'}</Button></div>

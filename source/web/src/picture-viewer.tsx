@@ -1,4 +1,4 @@
-import {useMemo,useState} from 'react'
+import {useMemo,useState,type ReactNode} from 'react'
 import {useLightboxState} from 'yet-another-react-lightbox'
 import {ImageGallery,type GallerySlide} from './image-gallery'
 import { Button } from '@/components/ui/button'
@@ -17,15 +17,17 @@ function HistoryPane({slides}:{slides:GallerySlide[]}){
 }
 
 
-type Props = { pictures: Picture[]; cell: string; deleteOnly: boolean; remove: (id:string) => Promise<void>; close: () => void }
+type Props = { pictures: Picture[]; cell: string; navigation:ReactNode; deleteOnly: boolean; remove: (id:string) => Promise<void>; close: () => void }
 
-export function PictureViewer({ pictures:initial, cell, deleteOnly, remove, close }: Props) {
+export function PictureViewer({ pictures:initial, cell, navigation, deleteOnly, remove, close }: Props) {
   const [pictures,setPictures]=useState(initial),[deleting,setDeleting]=useState(false),[error,setError]=useState('')
   // 结果按生成先后追加。刚打开看最新；从删除确认返回时看原图或邻图。
-  const [index, setIndex] = useState(pictures.length - 1)
+  const [index, setIndex] = useState(Math.max(0,pictures.length - 1))
+  const [source,setSource]=useState(initial)
+  if(source!==initial){setSource(initial);setPictures(initial);setIndex(Math.max(0,initial.length-1))}
   const [confirming, setConfirming] = useState(deleteOnly)
   const slides = useMemo(()=>pictures.map(({src,jobId,videoSrc}, i)=>({src,jobId,videoSrc,alt:`${cell} · 图 ${i+1}`})),[pictures,cell])
-  if (!confirming) return <ImageGallery slides={slides} index={index} close={close} history={<HistoryPane slides={slides}/>} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>
+  if (!confirming) return <ImageGallery slides={slides} index={index} close={close} navigation={navigation} history={slides.length>0&&<HistoryPane slides={slides}/>} requestDelete={i=>{setIndex(i);setConfirming(true)}}/>
 
   const picture = pictures[index]
   const cancel = () => {if(!deleting){setError('');if(deleteOnly)close();else setConfirming(false)}}
@@ -33,8 +35,8 @@ export function PictureViewer({ pictures:initial, cell, deleteOnly, remove, clos
     setDeleting(true);setError('')
     try {
       await remove(picture.id)
-      if (deleteOnly || pictures.length === 1) { close(); return }
-      setPictures(pictures.filter(p=>p.id!==picture.id)); setIndex(Math.min(index, pictures.length-2));setConfirming(false)
+      if (deleteOnly) { close(); return }
+      setPictures(pictures.filter(p=>p.id!==picture.id)); setIndex(Math.max(0,Math.min(index,pictures.length-2)));setConfirming(false)
     } catch(e){setError(e instanceof Error?e.message:'删除失败')}
     finally{setDeleting(false)}
   }

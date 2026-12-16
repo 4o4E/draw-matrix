@@ -59,7 +59,8 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     CREATE TABLE IF NOT EXISTS action_tags(actionId TEXT NOT NULL REFERENCES assets(id) ON DELETE CASCADE, tag TEXT NOT NULL, PRIMARY KEY(actionId,tag)) WITHOUT ROWID;
     CREATE TABLE IF NOT EXISTS jobs(id INTEGER PRIMARY KEY, roleId TEXT NOT NULL REFERENCES assets, actionId TEXT NOT NULL REFERENCES assets,
       status TEXT NOT NULL, input TEXT NOT NULL, error TEXT);
-    CREATE UNIQUE INDEX IF NOT EXISTS active_pair ON jobs(roleId,actionId) WHERE status IN ('queued','running');
+    DROP INDEX IF EXISTS active_pair;
+    CREATE UNIQUE INDEX IF NOT EXISTS executing_pair ON jobs(roleId,actionId) WHERE status IN ('running','cancelling');
     CREATE INDEX IF NOT EXISTS job_history ON jobs(roleId,actionId,id DESC);
     CREATE TABLE IF NOT EXISTS pictures(id TEXT PRIMARY KEY, roleId TEXT NOT NULL REFERENCES assets, actionId TEXT NOT NULL REFERENCES assets, file TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS picture_pair ON pictures(roleId,actionId);`)
@@ -68,31 +69,39 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     db.exec('ALTER TABLE pictures ADD COLUMN jobId INTEGER REFERENCES jobs(id)')
   db.exec('CREATE INDEX IF NOT EXISTS picture_job ON pictures(jobId) WHERE jobId IS NOT NULL')
   if(!db.prepare('PRAGMA table_info(jobs)').all().some(c=>c.name==='remoteId'))db.exec('ALTER TABLE jobs ADD COLUMN remoteId TEXT')
+  if(!db.prepare('PRAGMA table_info(assets)').all().some(c=>c.name==='position'))
+    db.exec('BEGIN IMMEDIATE; ALTER TABLE assets ADD COLUMN position INTEGER NOT NULL DEFAULT 0; UPDATE assets SET position=rowid; COMMIT')
+  db.exec('CREATE INDEX IF NOT EXISTS asset_order ON assets(axis,position)')
   const setRemote=db.prepare('UPDATE jobs SET remoteId=? WHERE id=?'),stopping=new AbortController()
-  const asset=db.prepare('SELECT * FROM assets WHERE id=?'), allAssets=db.prepare(`SELECT *,CASE WHEN axis='action' THEN
-    (SELECT json_group_array(tag) FROM action_tags WHERE actionId=assets.id) END AS tags FROM assets ORDER BY rowid`)
+  const asset=db.prepare('SELECT id,axis,name,prompt,refs FROM assets WHERE id=?'), allAssets=db.prepare(`SELECT *,row_number() OVER (PARTITION BY axis ORDER BY rowid) AS ordinal,CASE WHEN axis='action' THEN
+    (SELECT json_group_array(tag) FROM action_tags WHERE actionId=assets.id) END AS tags FROM assets ORDER BY axis,position,rowid`)
   const clearTags=db.prepare('DELETE FROM action_tags WHERE actionId=?'),addTag=db.prepare('INSERT INTO action_tags(actionId,tag) VALUES(?,?)')
-  const save=db.prepare('INSERT INTO assets(id,axis,name,prompt,refs) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,refs=excluded.refs')
+  const storedTags=db.prepare('SELECT json_group_array(tag ORDER BY tag) AS tags FROM action_tags WHERE actionId=?')
+  const save=db.prepare('INSERT INTO assets(id,axis,name,prompt,refs,position) VALUES(?,?,?,?,?,(SELECT coalesce(max(position),0)+1 FROM assets WHERE axis=?)) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,refs=excluded.refs')
   const allPics=db.prepare("SELECT id,roleId,actionId,jobId,'/media/'||file AS src,CASE WHEN file LIKE '%.gif' THEN '/media/'||substr(file,1,length(file)-4)||'.mp4' END AS videoSrc FROM pictures ORDER BY rowid")
-  const lastJobs=db.prepare(`SELECT j.id,j.roleId,j.actionId,j.status,j.error FROM jobs j JOIN (SELECT max(id) AS id FROM jobs GROUP BY roleId,actionId) t ON t.id=j.id WHERE j.status!='done' ORDER BY j.id`)
-  const recent=db.prepare("SELECT id,roleId,actionId,status,error FROM jobs WHERE status IN ('done','failed') ORDER BY id DESC LIMIT 20")
-  const next=db.prepare("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1"), mark=db.prepare('UPDATE jobs SET status=?,error=? WHERE id=?')
+  const lastJobs=db.prepare(`SELECT id,roleId,actionId,status,error FROM jobs j WHERE status IN ('running','queued','cancelling')
+    OR (status='failed' AND NOT EXISTS(SELECT 1 FROM jobs newer WHERE newer.roleId=j.roleId AND newer.actionId=j.actionId AND newer.id>j.id)) ORDER BY id`)
+  const recent=db.prepare("SELECT id,roleId,actionId,status,error FROM jobs WHERE status IN ('done','failed','cancelled') ORDER BY id DESC LIMIT 20")
+  // 各格按提交顺序取任务。跳过正在执行的格子，不堵住其他格子的并行槽。
+  const next=db.prepare(`SELECT * FROM jobs j WHERE status='queued' AND NOT EXISTS
+    (SELECT 1 FROM jobs busy WHERE busy.roleId=j.roleId AND busy.actionId=j.actionId AND busy.status IN ('running','cancelling')) ORDER BY id LIMIT 1`)
+  const mark=db.prepare('UPDATE jobs SET status=?,error=? WHERE id=?')
   const enqueue=db.prepare("INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,'queued',?)")
-  const jobContext=db.prepare('SELECT j.input,j.remoteId,p.file FROM jobs j LEFT JOIN pictures p ON p.jobId=j.id WHERE j.id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
-  const active=db.prepare("SELECT 1 FROM jobs WHERE roleId=? AND actionId=? AND status IN ('queued','running')"), filled=db.prepare('SELECT 1 FROM pictures WHERE roleId=? AND actionId=? LIMIT 1')
+  const jobContext=db.prepare('SELECT j.input,j.status,j.remoteId,p.file FROM jobs j LEFT JOIN pictures p ON p.jobId=j.id WHERE j.id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
+  const active=db.prepare("SELECT 1 FROM jobs WHERE roleId=? AND actionId=? AND status IN ('queued','running','cancelling')"), filled=db.prepare('SELECT 1 FROM pictures WHERE roleId=? AND actionId=? LIMIT 1')
   const jobById=db.prepare('SELECT * FROM jobs WHERE id=?'),latestId=db.prepare('SELECT id FROM jobs WHERE roleId=? AND actionId=? ORDER BY id DESC LIMIT 1')
   const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file,jobId) VALUES(?,?,?,?,?)')
   let revision=Date.now(), closing=false
-  const running=new Set()
+  const running=new Map()
   function state() {
     const groups={role:[],action:[],style:[]}
-    for(const {id,axis,name,prompt,refs,tags} of allAssets.all())groups[axis].push({id,...(name && {name}),prompt,refs:JSON.parse(refs),...(tags && {tags:JSON.parse(tags)})})
+    for(const {id,axis,name,ordinal,prompt,refs,tags} of allAssets.all())groups[axis].push({id,...(name?{name}:{ordinal}),prompt,refs:JSON.parse(refs),...(tags && {tags:JSON.parse(tags)})})
     return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency,videoModesEnabled:supportsVideoMode(getVideoProfile())}
   }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');try {const value=fn();db.exec('COMMIT');return value} catch(e){db.exec('ROLLBACK');throw e}
   }
-  async function execute(job) {
+  async function execute(job,signal) {
       const outputFiles=[]
       let input
       try {
@@ -111,7 +120,9 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
           for(const p of content)if(p.type==='input_image'&&!isGif(p.image_url))images.set(p.image_url,scaledRef(p.image_url,input.imageBounds))
           input.resized=images.size?await resizer.run({media,images,...input.imageBounds}):null
         }
+        signal.throwIfAborted()
         if((input.videoMode==='edit'||input.videoMode==='auto')&&!input.videoSources)input.videoSources=await editVideoSources(media,content)
+        signal.throwIfAborted()
         // 旧任务若需重新提交，沿用当时的模式；仅续查的任务不能补写未经记录的请求参数。
         if(video&&!job.remoteId&&!input.videoParams)input.videoParams=videoParameters(input.videoMode??(supportsVideoMode(cfg.profile)?'reference':undefined))
         // 历史与原样重试使用发送的同一份文件，素材库始终保留原图。
@@ -120,20 +131,24 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
         const actual=sentContent(input),id=randomUUID()
         let file
         if(video){
-          const client=arkClient(cfg,actual,stopping.signal,videoRequest)
+          const client=arkClient(cfg,actual,AbortSignal.any([signal,stopping.signal]),videoRequest)
           let remoteId=job.remoteId
           if(!remoteId){remoteId=await client.submit(media,input);setRemote.run(remoteId,job.id);revision++}
+          signal.throwIfAborted()
           file=id+'.gif';const gif=join(media,file),mp4=mp4Of(gif);outputFiles.push(gif,mp4)
           const result=await client.download(remoteId,mp4,videoPollMs)
-          input.videoOutput={...result,...await previewGif(mp4,gif)}
+          input.videoOutput={...result,...await previewGif(mp4,gif,signal)}
         }else{
-          const {bytes,format}=await generate(actual,media,cfg)
+          const {bytes,format}=await generate(actual,media,{...cfg,signal})
+          signal.throwIfAborted()
           file=`${id}.${format}`;writeFileSync(join(media,file),bytes,{flag:'wx'});outputFiles.push(join(media,file))
         }
+        signal.throwIfAborted()
         transaction(()=>{if(video)saveContext.run(JSON.stringify(input),job.id);record.run(id,job.roleId,job.actionId,file,job.id);mark.run('done',null,job.id)})
       } catch(e) {
+        for(const file of outputFiles)rmSync(file,{force:true})
+        if(signal.aborted){mark.run('cancelled',null,job.id);revision++;return}
         if(closing && input?.kind==='video' && e.name==='AbortError'){
-          for(const file of outputFiles)rmSync(file,{force:true})
           return
         }
         if(e.terminal){input.remoteTerminal=true;saveContext.run(JSON.stringify(input),job.id)}
@@ -142,17 +157,16 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
         const reason=e.statusCode===503 || /^(?:New API |Seedance |输入图无法读取或缩放|视频处理失败)/.test(e.message) ? e.message : input?.kind==='video'?'Seedance 网络连接或本地文件处理失败。已保存的方舟任务号可继续查询；未自动重新提交。':e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
         app.log.error({jobId:job.id,reason,...errorDetails(e)},'generation.failed')
         mark.run('failed',reason,job.id)
-        for(const file of outputFiles)rmSync(file,{force:true})
       }
       revision++
   }
   function startWorker() {
     while(!closing && running.size<concurrency) {
       const job=next.get();if(!job)break
-      // 先领取再启动异步请求；每次完成只补空闲位置，同一格仍只有一个在途任务。
       mark.run('running',null,job.id);revision++
-      const task=execute(job).finally(()=>{running.delete(task);startWorker()})
-      running.add(task)
+      const controller=new AbortController()
+      const task=execute(job,controller.signal).finally(()=>{running.delete(job.id);startWorker()})
+      running.set(job.id,{controller,task})
     }
   }
   app.register(serveStatic,{root:dist,index:'index.html',cacheControl:false})
@@ -166,6 +180,27 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     instruction=text.trim();revision++;return state()
   })
   app.get('/api/state',async()=>state())
+  const ordered=db.prepare('SELECT id FROM assets WHERE axis=? ORDER BY position,rowid'),setPosition=db.prepare('UPDATE assets SET position=? WHERE id=?')
+  app.put('/api/order/:axis',async req=>{
+    const {axis}=req.params,{original,ids}=req.body??{}
+    if(!['role','action'].includes(axis)||!Array.isArray(original)||!Array.isArray(ids))throw invalid('请选择角色或动作的排列顺序。')
+    transaction(()=>{
+      const rows=ordered.all(axis)
+      if(rows.length!==original.length||rows.some(({id},i)=>id!==original[i]))throw invalid('素材或顺序已变化，请重新打开排序。',409)
+      const wanted=new Set(ids)
+      if(ids.length!==rows.length||wanted.size!==rows.length||rows.some(({id})=>!wanted.has(id)))throw invalid('排序必须包含该类型全部素材且不重复。')
+      ids.forEach((id,i)=>setPosition.run(i+1,id))
+    })
+    revision++;return state()
+  })
+  app.post('/api/jobs/:id/cancel',async(req,reply)=>{
+    const job=jobById.get(req.params.id)
+    if(!job)throw invalid('任务不存在。',404)
+    if(job.status==='queued')mark.run('cancelled',null,job.id)
+    else if(job.status==='running'){mark.run('cancelling',null,job.id);running.get(job.id).controller.abort()}
+    else if(job.status!=='cancelling'&&job.status!=='cancelled')throw invalid('任务已结束，无法取消。',409)
+    revision++;return reply.send(state())
+  })
   app.get('/api/jobs/:id/context',async req=>{
     const row=jobContext.get(req.params.id)
     if(!row)throw invalid('任务不存在。',404)
@@ -173,7 +208,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     const video=input.kind==='video'
     const outputFile=video&&row.file&&join(media,mp4Of(row.file))
     const videoOutput=input.videoOutput??(outputFile&&existsSync(outputFile)?await probe(outputFile,'mov'):undefined)
-    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf,...(video&&{videoPrompt:videoPrompt(input.content),videoMode:input.videoMode??(supportsVideoMode(input.profile)?'reference':undefined),videoParams:input.videoParams,videoOutput,videoSources:input.videoSources,remoteId:row.remoteId,resumable:!!row.remoteId&&!input.remoteTerminal})}
+    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf,variantOf:input.variantOf,...(video&&{videoPrompt:videoPrompt(input.content),videoMode:input.videoMode??(supportsVideoMode(input.profile)?'reference':undefined),videoParams:input.videoParams,videoOutput,videoSources:input.videoSources,remoteId:row.remoteId,resumable:!!row.remoteId&&row.status==='failed'&&!input.remoteTerminal})}
     // 旧任务没有保存组装后的请求，只展示当时确实记录的素材和文字。
     const content=[]
     if(input.instruction)content.push({type:'input_text',text:input.instruction})
@@ -194,7 +229,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   function discard(files){for(const file of files){rmSync(join(media,file),{force:true});discardThumb(file)}}
   function saveAsset(id,axis,name,prompt,refs,tags) {
     transaction(()=>{
-      save.run(id,axis,name||null,prompt,JSON.stringify(refs))
+      save.run(id,axis,name||null,prompt,JSON.stringify(refs),axis)
       if(tags!==undefined){
         clearTags.run(id)
         for(const tag of tags)addTag.run(id,tag)
@@ -235,8 +270,11 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
         return storeRef(bytes,format,created)
       })
       if(created.some(isGif)){
+        // 排序不属于表单内容；只检查本次保存会覆盖的素材字段和标签。
+        const previousTags=tags!==undefined&&storedTags.get(id).tags
         await convertRefs(created)
-        if(JSON.stringify(asset.get(id))!==JSON.stringify(old))throw invalid('转换期间素材已修改，请刷新后重试。',409)
+        if(JSON.stringify(asset.get(id))!==JSON.stringify(old)||(tags!==undefined&&storedTags.get(id).tags!==previousTags))
+          throw invalid('转换期间素材已修改，请刷新后重试。',409)
       }
       saveAsset(id,axis,name,prompt,refs,tags)
       for(const src of refs)existing.delete(src)
@@ -263,7 +301,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     }
     const column=axis==='role'?'roleId':'actionId',where=`WHERE ${column}=?`
     const files=transaction(()=>{
-      if(db.prepare(`SELECT 1 FROM jobs ${where} AND status IN ('queued','running') LIMIT 1`).get(id))
+      if(db.prepare(`SELECT 1 FROM jobs ${where} AND status IN ('queued','running','cancelling') LIMIT 1`).get(id))
         throw invalid('仍有排队或生成中的任务，请等任务结束后再删除。',409)
       const pictures=db.prepare(`SELECT file FROM pictures ${where}`).all(id)
       if(req.body?.pictureCount!==pictures.length)throw invalid('成图数量已变化，请核对后再次确认。',409)
@@ -308,7 +346,10 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
         const source=retrySource(pair.retryOf)
         if(source.roleId!==roleId || source.actionId!==actionId || missingOnly)throw invalid('重试必须对应原任务的格子。')
       }
-      if(active.get(roleId,actionId) || (missingOnly && filled.get(roleId,actionId)))continue
+      if(pair.variantOf!==undefined){
+        const source=Number.isSafeInteger(pair.variantOf)&&jobById.get(pair.variantOf)
+        if(!source||source.roleId!==roleId||source.actionId!==actionId||pair.retryOf!==undefined||missingOnly||typeof pair.template!=='string')throw invalid('调整版本必须对应原任务和本次确认的模板。')
+      }else if(active.get(roleId,actionId) || (missingOnly && filled.get(roleId,actionId)))continue
       let style
       if(pair.styleId!=null){
         const row=typeof pair.styleId==='string' && asset.get(pair.styleId)
@@ -327,7 +368,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
       const kind=usesVideo(compiled.content)?'video':'image',cfg=config(kind)
       const selectable=kind==='video'&&supportsVideoMode(cfg.profile)
       if(pair.videoMode!==undefined&&(!selectable||typeof pair.videoMode!=='string'||!Object.hasOwn(videoModes,pair.videoMode)))throw invalid('所选视频模式不适用于当前模型或参考素材。')
-      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}}),imageBounds:cfg.imageBounds,retryOf:pair.retryOf,
+      enqueue.run(roleId,actionId,JSON.stringify({template,...compiled,...(style && {style:{id:style.id,name:style.name}}),imageBounds:cfg.imageBounds,retryOf:pair.retryOf,variantOf:pair.variantOf,
         ...(kind==='video'&&{kind,model:cfg.model,profile:cfg.profile,endpoint:cfg.endpoint,videoParams:videoParameters(selectable?pair.videoMode??'edit':undefined)}),...(selectable&&{videoMode:pair.videoMode??'edit'})}))
     }})
     revision++;startWorker();reply.code(202);return state()
@@ -337,9 +378,10 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     if(!pic)throw invalid('图片已不存在。',404)
     db.prepare('DELETE FROM pictures WHERE id=?').run(req.params.id);revision++;discard(isGif(pic.file)?[pic.file,mp4Of(pic.file)]:[pic.file]);return state()
   })
-  app.addHook('onClose',async()=>{closing=true;stopping.abort();await Promise.all(running);await resizer.destroy();db.close()})
+  app.addHook('onClose',async()=>{closing=true;stopping.abort();await Promise.all(Array.from(running.values(),worker=>worker.task));await resizer.destroy();db.close()})
   return {app,resume(){
     // 已取到方舟任务号只续查；创建结果未知时不能安全地重复计费请求。
+    db.exec("UPDATE jobs SET status='cancelled' WHERE status='cancelling'")
     db.exec("UPDATE jobs SET status='queued' WHERE status='running' AND remoteId IS NOT NULL")
     const reason='上次运行中断，未自动重试。'
     for(const {id} of db.prepare("UPDATE jobs SET status='failed',error=? WHERE status='running' RETURNING id").all(reason))

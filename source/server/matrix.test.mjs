@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, writeFileSync, mkdirSync, existsSync, watch } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 import { randomUUID } from 'node:crypto'
@@ -24,7 +24,7 @@ async function fixture(t,{videoEnv={},videoRequest,logStream}={}) {
   mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
   const calls=[];let env={},dispatch=success,instance,session
   const start=async(token=loginToken)=>{instance=createApp({directory,dist,logStream,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
-    assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch()
+    assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch(opts)
   })});instance.resume()
     const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token}})
     assert.equal(login.statusCode,204,login.body);session=login.headers['set-cookie'].split(';')[0]
@@ -202,6 +202,92 @@ for(const limit of [4,2])test(`并行上限 ${limit}：饱和时排队，释放�
     else assert.match(content[0].text,/^表情\d+\n/)
   }
   await f.restart();assert.equal((await f.get()).instruction,'按新的绘制要求');await f.post([pairs[1]]);await f.idle();assert.match(f.calls.at(-1).input[0].content[0].text,/^按新的绘制要求\n/)
+})
+
+test('共享排序迁移、跨设备冲突与导出：移动不改变身份，新素材追加',async t=>{
+  const f=await fixture(t);f.token()
+  const [r,s,a,b,c]=Array.from({length:5},()=>randomUUID())
+  for(const id of [r,s])await f.put('role',id,{refs:[ref]})
+  for(const id of [a,b])await f.put('action',id,{prompt:'x',refs:[],tags:['同组']})
+  await f.restart(()=>{const db=new DatabaseSync(join(f.directory,'matrix.sqlite'));db.exec('DROP INDEX asset_order; ALTER TABLE assets DROP COLUMN position');db.close()})
+  const order=(axis,original,ids)=>f.call('PUT',`/api/order/${axis}`,{original,ids})
+  assert.deepEqual((await f.get()).actions.map(x=>x.id),[a,b])
+  assert.equal((await order('action',[a,b],[b,b])).statusCode,400)
+  assert.equal((await order('action',[a,b],[b,a])).statusCode,200)
+  assert.equal((await order('action',[a,b],[a,b])).statusCode,409)
+  assert.equal((await order('role',[r,s],[s,r])).statusCode,200)
+  await f.put('action',c,{prompt:'新',refs:[]});await f.restart()
+  const state=await f.get();assert.deepEqual(state.roles.map(x=>x.id),[s,r]);assert.deepEqual(state.actions.map(x=>[x.id,x.ordinal]),[[b,2],[a,1],[c,3]])
+  assert.deepEqual(state.jobs,[])
+  await f.post([a,b].map(actionId=>({roleId:r,actionId})));await f.idle()
+  const zip=await f.call('GET',`/api/roles/${r}/export.zip?tag=${encodeURIComponent('同组')}`)
+  const names=zip.rawPayload.toString();assert.match(names,/0001-动作 2\/001\.png/);assert.match(names,/0002-动作 1\/001\.png/)
+})
+
+test('动作 GIF 转换不与排序冲突，但不能覆盖转换期间其他设备修改的素材和标签',async t=>{
+  const f=await fixture(t),id=randomUUID(),other=randomUUID(),path=`/api/assets/action/${id}`
+  const initial={name:'原名',prompt:'文字',refs:[],tags:['原标签']}
+  await f.put('action',id,initial);await f.put('action',other,{prompt:'另一个动作',refs:[]})
+  // 在原 GIF 已写入、异步转码尚未提交时，从另一客户端操作同一动作。
+  async function overlap(edit){
+    const staged=Promise.withResolvers(),watcher=watch(join(f.directory,'media'),(_event,name)=>{if(name?.endsWith('.gif'))staged.resolve()})
+    try{
+      const pending=f.call('PUT',path,{...initial,refs:[motionRef]})
+      await Promise.race([waitForSlot(staged),pending.then(()=>{throw Error('未在转码期间执行第二个请求')})])
+      watcher.close()
+      const otherResponse=await edit();assert.equal(otherResponse.statusCode,200,otherResponse.body)
+      return await pending
+    }finally{watcher.close()}
+  }
+  const order=await overlap(()=>f.call('PUT','/api/order/action',{original:[id,other],ids:[other,id]}))
+  assert.equal(order.statusCode,200,order.body)
+  const actions=order.json().actions;assert.deepEqual(actions.map(a=>a.id),[other,id]);assert.match(actions[1].refs[0],/\.gif$/)
+  const current={...initial,refs:actions[1].refs}
+  assert.equal((await overlap(()=>f.call('PUT',path,{...current,tags:['新标签']}))).statusCode,409)
+  assert.deepEqual((await f.get()).actions[1].tags,['新标签'])
+  assert.equal((await overlap(()=>f.call('PUT',path,{...current,name:'新名',tags:['新标签']}))).statusCode,409)
+  const saved=(await f.get()).actions[1];assert.equal(saved.name,'新名');assert.deepEqual(saved.refs,current.refs)
+})
+
+test('同格调整按顺序执行；按编号取消只影响该版本，取消后迟到的图片不入库',async t=>{
+  const f=await fixture(t);f.token()
+  const roleId=randomUUID(),actionId=randomUUID(),b=randomUUID(),p={roleId,actionId}
+  await f.put('role',roleId,{refs:[ref]});for(const id of [actionId,b])await f.put('action',id,{prompt:'最初',refs:[]})
+  const started=Promise.withResolvers(),late=Promise.withResolvers();let firstSignal
+  f.respond(async opts=>{if(!firstSignal){firstSignal=opts.signal;started.resolve();await late.promise}return success()})
+  const variant=(id,text)=>({...p,variantOf:id,template:text,images:[]}),cancel=id=>f.call('POST',`/api/jobs/${id}/cancel`)
+  try{
+    const first=(await f.post([p])).json().jobs[0].id;await waitForSlot(started)
+    const second=(await f.post([variant(first,'版本二')])).json().jobs.at(-1).id
+    const third=(await f.post([variant(first,'版本三')])).json().jobs.at(-1).id
+    await f.post([p]);assert.deepEqual((await f.get()).jobs.map(j=>j.status),['running','queued','queued']);assert.equal(f.calls.length,1)
+    assert.equal((await f.post([{...variant(first,'错误'),actionId:b}])).statusCode,400)
+    await f.post([{roleId,actionId:b}])
+    assert.equal((await cancel(second)).statusCode,200)
+    assert.equal((await cancel(first)).statusCode,200);assert.equal(firstSignal.aborted,true);late.resolve()
+    const state=await f.idle();assert.deepEqual(state.pictures.map(x=>x.actionId).sort(),[actionId,b].sort())
+    assert.deepEqual(state.recent.filter(j=>j.actionId===actionId).map(j=>[j.id,j.status]),[[third,'done'],[second,'cancelled'],[first,'cancelled']])
+    assert.equal(f.calls.length,3);assert.equal(f.calls.some(call=>call.input[0].content[0].text==='版本二'),false)
+    assert.equal((await cancel(third)).statusCode,409)
+    const ctx=(await f.call('GET',`/api/jobs/${third}/context`)).json();assert.equal(ctx.variantOf,first);assert.equal(ctx.content[0].text,'版本三')
+    await f.post([variant(third,'在编辑期间原任务完成')]);assert.equal((await f.idle()).pictures.length,3)
+    await f.restart();assert.equal((await f.get()).recent.find(j=>j.id===first).status,'cancelled');assert.equal(f.calls.length,4)
+  }finally{late.resolve()}
+})
+
+test('取消运行中的方舟任务只中止本地轮询，重启不恢复该任务',async t=>{
+  const polled=Promise.withResolvers();let submissions=0
+  const videoEnv={SEEDANCE_API_KEY:'offline',SEEDANCE_MODEL:'ep-test'}
+  const f=await fixture(t,{videoEnv,videoRequest:async(url,init)=>{
+    if(url.endsWith('/files'))return Response.json({download_url:'https://test.invalid/ref'})
+    if(init.method==='POST'){submissions++;return Response.json({id:'cgt-original'})}
+    polled.resolve();return Response.json({status:'running'})
+  }})
+  const roleId=randomUUID(),actionId=randomUUID();await f.put('role',roleId,{refs:[ref]});await f.put('action',actionId,{refs:[motionRef]})
+  const id=(await f.post([{roleId,actionId}])).json().jobs[0].id;await waitForSlot(polled)
+  await f.call('POST',`/api/jobs/${id}/cancel`);assert.equal((await f.idle()).recent[0].status,'cancelled')
+  await f.restart();assert.deepEqual((await f.get()).pictures,[]);assert.deepEqual((await f.get()).jobs,[]);assert.equal(submissions,1)
+  const ctx=(await f.call('GET',`/api/jobs/${id}/context`)).json();assert.equal(ctx.remoteId,'cgt-original');assert.equal(ctx.resumable,false)
 })
 
 test('并行上限只能是正整数',()=>{

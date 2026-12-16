@@ -23,7 +23,9 @@ function ViewerActions({ slides,requestDelete,video,toggleVideo }: Actions & {vi
       if(sign<0)prev();else next()
     })
   },[slides.length,prev,next,subscribeSensors])
-  const slide=slides[currentIndex],{src,alt:label}=slide,playing=slide===video
+  const slide=slides[currentIndex]
+  if(!slide)return <div className="viewer-actions"><Button size="icon-sm" variant="ghost" aria-label="关闭预览" onClick={close}><X/></Button></div>
+  const {src,alt:label}=slide,playing=slide===video
   const toggleLabel=playing?'返回 GIF':'查看原视频'
   return <div className="viewer-actions" role="group" aria-label="图片操作">
     {slides.length>1 && <Button size="icon-sm" variant="ghost" title="上一张" aria-label="上一张" onClick={()=>prev()}><ChevronLeft/></Button>}
@@ -36,7 +38,7 @@ function ViewerActions({ slides,requestDelete,video,toggleVideo }: Actions & {vi
     <Button size="icon-sm" variant="ghost" title="关闭预览" aria-label="关闭预览" onClick={close}><X/></Button>
   </div>
 }
-export function ImageGallery({slides,index,requestDelete,close,history,root,preferVideo=false}:Actions & {index:number;close:()=>void;history?:ReactNode;root?:HTMLElement;preferVideo?:boolean}) {
+export function ImageGallery({slides,index,requestDelete,close,history,navigation,root,preferVideo=false}:Actions & {index:number;close:()=>void;history?:ReactNode;navigation?:ReactNode;root?:HTMLElement;preferVideo?:boolean}) {
   const tap=useRef<{x:number;y:number}|null>(null)
   const [video,setVideo]=useState<GallerySlide|null>(preferVideo&&slides[index].videoSrc?slides[index]:null)
   return <Lightbox open portal={{root}} className={`picture-viewer${history?' with-history':''}`} close={close} index={index} slides={slides}
@@ -48,7 +50,7 @@ export function ImageGallery({slides,index,requestDelete,close,history,root,pref
     }}}
     on={{click:()=>{if(tap.current){tap.current=null;close()}},view:({index:i})=>setVideo(preferVideo&&slides[i].videoSrc?slides[i]:null)}}
     labels={{ Previous:'上一张', Next:'下一张', Close:'关闭预览' }}
-    render={{buttonPrev:()=>null,buttonNext:()=>null,controls:history?()=>history:undefined,
+    render={{buttonPrev:()=>null,buttonNext:()=>null,controls:history||navigation?()=><>{navigation}{history}{!slides.length&&<button type="button" className="empty-cell-preview" aria-label="此格暂无成图，关闭预览" onClick={close}>此格暂无成图</button>}</>:undefined,
       slide:({slide,offset})=>offset===0 && slide===video && video.videoSrc
         ? <video className="viewer-video" aria-label={video.alt} src={video.videoSrc} controls playsInline autoPlay onPointerDown={e=>e.stopPropagation()} onKeyDown={e=>{if(e.key!=='Escape')e.stopPropagation()}}/>:null}}
     toolbar={{buttons:[<ViewerActions key="actions" slides={slides} requestDelete={requestDelete} video={video} toggleVideo={setVideo}/>]}}/>
