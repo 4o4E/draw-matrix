@@ -19,11 +19,11 @@ const waitForSlot=gate=>Promise.race([gate.promise,new Promise((_,reject)=>Abort
 
 const loginToken='offline-tests-only-not-a-deployment-token'
 const endpoint='https://gateway.example.test/v1/responses'
-async function fixture(t,{videoEnv={},videoRequest,logStream}={}) {
+async function fixture(t,{videoEnv={},videoRequest,retryDelayMs=10,logStream}={}) {
   const directory=mkdtempSync(join(tmpdir(),'draw-matrix-test-')),dist=join(directory,'web')
   mkdirSync(dist);writeFileSync(join(dist,'index.html'),'<title>test</title>')
   const calls=[];let env={},dispatch=success,instance,session
-  const start=async(token=loginToken)=>{instance=createApp({directory,dist,logStream,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
+  const start=async(token=loginToken)=>{instance=createApp({directory,dist,logStream,loginToken:token,getVideoProfile:()=>videoProfile(videoEnv),config:kind=>kind==='video'?readVideoConfig(videoEnv):readConfig(env),videoRequest,videoPollMs:10,retryDelayMs,concurrency:readConcurrency(env),generate:(input,media,cfg)=>generateImage(input,media,cfg,async(url,opts)=>{
     assert.equal(url,endpoint);assert.equal(opts.headers.Authorization,'Bearer unit-test-only');calls.push(JSON.parse(opts.body));return dispatch(opts)
   })});instance.resume()
     const login=await instance.app.inject({method:'POST',url:'/api/login',payload:{token}})
@@ -668,4 +668,75 @@ test('GIF 成品保留原视频帧时间戳，最高每 10 ms 一帧，不补帧
     const info=await previewGif(mp4,gif),end=Math.round(info.seconds*100)
     assert.deepEqual(timestamps(gif,true),[...new Set(timestamps(mp4,false))].filter(ts=>ts<end),`${rate} fps; VFR=${vfr}`)
   }
+})
+
+test('多次原词重试：出图即停、耗尽停止、必败错误停手、取消终止链条且冷却不阻塞他格',async t=>{
+  const f=await fixture(t,{retryDelayMs:15});f.token()
+  const [r,a,b]=Array.from({length:3},()=>randomUUID())
+  await f.put('role',r,{refs:[ref]});await f.put('action',a,{refs:[],prompt:'微笑'});await f.put('action',b,{refs:[],prompt:'挥手'})
+  // 1) 初始失败，选择重试 5 次，在第 3 次出图并立即停止。
+  let n=0
+  f.respond(()=>++n<=3?Response.json({status:'completed',output:[]}):success())
+  await f.post([{roleId:r,actionId:a}]);const initial=(await f.idle()).jobs[0]
+  assert.equal(initial.status,'failed');assert.equal(initial.retryable,true)
+  for(const bad of [0,21,1.5,'5'])assert.equal((await f.call('POST',`/api/jobs/${initial.id}/retry`,{maxAttempts:bad})).statusCode,400)
+  assert.equal((await f.call('POST',`/api/jobs/${initial.id}/retry`,{maxAttempts:5})).statusCode,202)
+  let state=await f.idle()
+  assert.equal(state.pictures.length,1);assert.equal(f.calls.length,4)
+  const winner=state.pictures[0],winCtx=(await f.call('GET',`/api/jobs/${winner.jobId}/context`)).json()
+  assert.deepEqual(winCtx.retryPlan,{attempt:3,total:5})
+  assert.deepEqual(state.recent.slice(0,4).map(j=>[j.status,j.retryAttempt,j.retryTotal]),[['done',3,5],['failed',2,5],['failed',1,5],['failed',undefined,undefined]])
+
+  // 2) 全部耗尽（3 次均 429），停在 3/3。
+  f.respond(()=>new Response('',{status:429}))
+  await f.post([{roleId:r,actionId:a}]);const fail2=(await f.idle()).jobs[0]
+  assert.equal((await f.call('POST',`/api/jobs/${fail2.id}/retry`,{maxAttempts:3})).statusCode,202)
+  state=await f.idle()
+  assert.equal(state.jobs[0].status,'failed');assert.equal(state.jobs[0].retryAttempt,3);assert.equal(state.jobs[0].retryTotal,3)
+  assert.equal(f.calls.length,8)
+
+  // 3) 401 令牌无效与图块超限属于必败错误，第 1 次失败后立即停手。
+  for(const reply of [
+    ()=>new Response('',{status:401}),
+    ()=>Response.json({error:{message:'requires 33592 patches after processing, exceeding the limit of 30000'}},{status:400})
+  ]){
+    const latest=(await f.get()).jobs[0],before=f.calls.length
+    f.respond(reply)
+    assert.equal((await f.call('POST',`/api/jobs/${latest.id}/retry`,{maxAttempts:5})).statusCode,202)
+    state=await f.idle()
+    assert.equal(f.calls.length,before+1)
+    assert.equal(state.jobs[0].status,'failed');assert.equal(state.jobs[0].retryAttempt,1);assert.equal(state.jobs[0].retryTotal,5)
+    assert.match(state.jobs[0].error,/已停止剩余重试/)
+  }
+
+  // 4) 冷却期间不阻塞其他格子，且取消排队中的下一次重试会终止整条链。
+  const slow=await fixture(t,{retryDelayMs:5000});slow.token(1);await slow.restart()
+  await slow.put('role',r,{refs:[ref]});await slow.put('action',a,{refs:[],prompt:'甲'});await slow.put('action',b,{refs:[],prompt:'乙'})
+  slow.respond(()=>new Response('',{status:429}))
+  await slow.post([{roleId:r,actionId:a}]);const failedA=(await slow.idle()).jobs[0]
+  let callsA=0
+  slow.respond(opts=>{const text=JSON.parse(opts.body).input[0].content[0].text;if(text.startsWith('甲')){callsA++;return new Response('',{status:429})}return success()})
+  assert.equal((await slow.call('POST',`/api/jobs/${failedA.id}/retry`,{maxAttempts:4})).statusCode,202)
+  const until=Date.now()+2000;let queuedNext
+  while(Date.now()<until){const s=await slow.get();queuedNext=s.jobs.find(j=>j.actionId===a&&j.status==='queued'&&j.retryAttempt===2);if(queuedNext)break;await new Promise(ok=>setTimeout(ok,10))}
+  assert.ok(queuedNext,'应在冷却中排入第 2 次重试')
+  // 此时唯一并发槽空闲，他格 b 必须能立即执行并完成，不被 a 的 5 秒冷却堵住。
+  await slow.post([{roleId:r,actionId:b}])
+  const waitB=Date.now()+2000;let doneB=false
+  while(Date.now()<waitB){if((await slow.get()).pictures.some(p=>p.actionId===b)){doneB=true;break}await new Promise(ok=>setTimeout(ok,10))}
+  assert.equal(doneB,true)
+  assert.equal((await slow.call('POST',`/api/jobs/${queuedNext.id}/cancel`)).statusCode,200)
+  const settled=await slow.idle()
+  assert.equal(callsA,1);assert.equal(settled.recent.find(j=>j.id===queuedNext.id).status,'cancelled')
+})
+
+test('视频任务仅支持单次重试，拒绝多次自动重试',async t=>{
+  const videoEnv={SEEDANCE_API_KEY:'offline',SEEDANCE_MODEL:'ep-test'}
+  const f=await fixture(t,{videoEnv,videoRequest:async()=>Response.json({error:{message:'boom'}},{status:500})})
+  const r=randomUUID(),a=randomUUID();await f.put('role',r,{refs:[ref]});await f.put('action',a,{refs:[motionRef]})
+  await f.post([{roleId:r,actionId:a}]);const failed=(await f.idle()).jobs[0]
+  assert.equal(failed.kind,'video')
+  assert.equal((await f.call('POST',`/api/jobs/${failed.id}/retry`,{maxAttempts:3})).statusCode,400)
+  assert.equal((await f.call('POST',`/api/jobs/${failed.id}/retry`,{maxAttempts:1})).statusCode,202)
+  await f.idle()
 })

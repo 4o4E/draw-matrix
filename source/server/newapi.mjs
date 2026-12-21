@@ -69,7 +69,7 @@ function redact(detail,key,parts){
     .replace(/\bBearer\s+[^\s,;"']+|\bsk-[\w-]+/gi,'[凭据]').replace(/((?:api[_-]?key|token|password|secret)["']?\s*[:=]\s*["']?)[^\s,;"']+/gi,'$1[已隐藏]')
     .replace(/[A-Za-z0-9+/=]{100,}/g,'[长数据]').replace(/[\x00-\x1f\x7f-\x9f\u2028-\u202e]+/g,' ').trim()
 }
-export function gatewayError(response,data,summary,key,parts){
+export function gatewayError(response,data,summary,key,parts,nonRetryable=false){
   const error=data?.response?.error??data?.error??data
   const message=typeof error==='string'?error:error?.message??data?.response?.incomplete_details?.reason??data?.incomplete_details?.reason
   const ids=[response.headers.get('x-oneapi-request-id'),response.headers.get('x-request-id'),data?.request_id,error?.request_id]
@@ -77,8 +77,11 @@ export function gatewayError(response,data,summary,key,parts){
   const detail=redact(fields.join(' · '),key,parts)
   // 请求号单独保留，长错误正文不能挤掉定位所需的关联信息。
   const requestId=ids.find(id=>typeof id==='string'&&/^[\w.:-]{1,128}$/.test(id)&&redact(id,key,parts)===id)
-  const hint=/patches.*exceeding the limit/i.test(detail)?'请缩小输入图片的像素尺寸后再生成。':''
-  return new Error([summary,detail.slice(0,640),hint,requestId&&`请求 ID：${requestId}`].filter(Boolean).join('；'))
+  const overLimit=/patches.*exceeding the limit/i.test(detail)
+  const hint=overLimit?'请缩小输入图片的像素尺寸后再生成。':''
+  const err=new Error([summary,detail.slice(0,640),hint,requestId&&`请求 ID：${requestId}`].filter(Boolean).join('；'))
+  if(nonRetryable||overLimit)err.nonRetryable=true
+  return err
 }
 
 export async function generateImage(parts, media, config, request=fetch) {
@@ -96,7 +99,7 @@ export async function generateImage(parts, media, config, request=fetch) {
   if (!response.ok) {
     const data=await errorEnvelope(response)
     const hint={401:'令牌无效',403:'令牌无渠道或模型权限',429:'额度或频率受限',503:'没有可用渠道'}[response.status]
-    throw gatewayError(response,data,`New API HTTP ${response.status}${hint?'：'+hint:''}`,config.key,parts)
+    throw gatewayError(response,data,`New API HTTP ${response.status}${hint?'：'+hint:''}`,config.key,parts,response.status===401||response.status===403)
   }
   return readImageResponse(response,config.key,parts)
 }

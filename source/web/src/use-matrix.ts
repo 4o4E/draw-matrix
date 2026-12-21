@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { Asset, Picture } from './matrix'
 
-export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'cancelling'|'cancelled'|'failed'|'done'; error:string|null }
+export type Job = { id:number; roleId:string; actionId:string; status:'queued'|'running'|'cancelling'|'cancelled'|'failed'|'done'; error:string|null; retryAttempt?:number; retryTotal?:number; kind?:'video'; retryable?:boolean; resumable?:boolean }
 export const isActive=(j:Job)=>j.status==='running'||j.status==='queued'||j.status==='cancelling'
 export type Matrix = { revision:number; roles:Asset[]; actions:Asset[]; styles:Asset[]; pictures:(Picture & {roleId:string;actionId:string})[]; jobs:Job[]; recent:Job[]; concurrency:number; instruction:string; defaultPrompt:string; videoModesEnabled:boolean }
 

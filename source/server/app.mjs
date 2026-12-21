@@ -25,6 +25,14 @@ function loadSQLite(){
 }
 const {DatabaseSync}=loadSQLite()
 const uuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const maxRetryAttempts=20
+function formatJob({id,roleId,actionId,status,error,retryAttempt,retryTotal,kind,retryable,resumable}){
+  return {id,roleId,actionId,status,error,
+    ...(retryAttempt&&retryTotal&&{retryAttempt,retryTotal}),
+    ...(kind==='video'&&{kind}),
+    ...(retryable?{retryable:true}:{}),
+    ...(resumable?{resumable:true}:{})}
+}
 
 const scaledRef=(src,{width,height})=>src.replace(/\.(\w+)$/,`-${width}x${height}.$1`)
 function sentContent({content,resized}){
@@ -44,7 +52,7 @@ function* inputRefs(raw) {
   }
 }
 
-export function createApp({directory,dist,config,getVideoProfile,loginToken,concurrency=defaultConcurrency,generate=generateImage,videoRequest=fetch,videoPollMs=5000,logStream}) {
+export function createApp({directory,dist,config,getVideoProfile,loginToken,concurrency=defaultConcurrency,generate=generateImage,videoRequest=fetch,videoPollMs=5000,retryDelayMs=3000,logStream}) {
   // Fastify 在响应头已发出后以 warn 记录流错误，客户端取消下载是 info；不打印正常访问流水。
   const app=Fastify({logger:{level:'warn',stream:logStream,serializers:{err:errorDetails}},bodyLimit:64*1024*1024})
   registerHttpErrors(app)
@@ -79,12 +87,14 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   const storedTags=db.prepare('SELECT json_group_array(tag ORDER BY tag) AS tags FROM action_tags WHERE actionId=?')
   const save=db.prepare('INSERT INTO assets(id,axis,name,prompt,refs,position) VALUES(?,?,?,?,?,(SELECT coalesce(max(position),0)+1 FROM assets WHERE axis=?)) ON CONFLICT(id) DO UPDATE SET name=excluded.name,prompt=excluded.prompt,refs=excluded.refs')
   const allPics=db.prepare("SELECT id,roleId,actionId,jobId,'/media/'||file AS src,CASE WHEN file LIKE '%.gif' THEN '/media/'||substr(file,1,length(file)-4)||'.mp4' END AS videoSrc FROM pictures ORDER BY rowid")
-  const lastJobs=db.prepare(`SELECT id,roleId,actionId,status,error FROM jobs j WHERE status IN ('running','queued','cancelling')
+  const jobFields=`id,roleId,actionId,status,error,json_extract(input,'$.retryPlan.attempt') AS retryAttempt,json_extract(input,'$.retryPlan.total') AS retryTotal,json_extract(input,'$.kind') AS kind,CASE WHEN json_extract(input,'$.content') IS NOT NULL THEN 1 ELSE 0 END AS retryable,CASE WHEN remoteId IS NOT NULL AND status='failed' AND coalesce(json_extract(input,'$.remoteTerminal'),0)=0 THEN 1 ELSE 0 END AS resumable`
+  const lastJobs=db.prepare(`SELECT ${jobFields} FROM jobs j WHERE status IN ('running','queued','cancelling')
     OR (status='failed' AND NOT EXISTS(SELECT 1 FROM jobs newer WHERE newer.roleId=j.roleId AND newer.actionId=j.actionId AND newer.id>j.id)) ORDER BY id`)
-  const recent=db.prepare("SELECT id,roleId,actionId,status,error FROM jobs WHERE status IN ('done','failed','cancelled') ORDER BY id DESC LIMIT 20")
+  const recent=db.prepare(`SELECT ${jobFields} FROM jobs WHERE status IN ('done','failed','cancelled') ORDER BY id DESC LIMIT 20`)
   // 各格按提交顺序取任务。跳过正在执行的格子，不堵住其他格子的并行槽。
-  const next=db.prepare(`SELECT * FROM jobs j WHERE status='queued' AND NOT EXISTS
-    (SELECT 1 FROM jobs busy WHERE busy.roleId=j.roleId AND busy.actionId=j.actionId AND busy.status IN ('running','cancelling')) ORDER BY id LIMIT 1`)
+  const nextCandidates=db.prepare(`SELECT * FROM jobs j WHERE status='queued' AND NOT EXISTS
+    (SELECT 1 FROM jobs busy WHERE busy.roleId=j.roleId AND busy.actionId=j.actionId AND busy.status IN ('running','cancelling'))
+    AND NOT EXISTS (SELECT 1 FROM jobs earlier WHERE earlier.roleId=j.roleId AND earlier.actionId=j.actionId AND earlier.status='queued' AND earlier.id<j.id) ORDER BY id`)
   const mark=db.prepare('UPDATE jobs SET status=?,error=? WHERE id=?')
   const enqueue=db.prepare("INSERT INTO jobs(roleId,actionId,status,input) VALUES(?,?,'queued',?)")
   const jobContext=db.prepare('SELECT j.input,j.status,j.remoteId,p.file FROM jobs j LEFT JOIN pictures p ON p.jobId=j.id WHERE j.id=?'),saveContext=db.prepare('UPDATE jobs SET input=? WHERE id=?')
@@ -92,11 +102,20 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   const jobById=db.prepare('SELECT * FROM jobs WHERE id=?'),latestId=db.prepare('SELECT id FROM jobs WHERE roleId=? AND actionId=? ORDER BY id DESC LIMIT 1')
   const record=db.prepare('INSERT INTO pictures(id,roleId,actionId,file,jobId) VALUES(?,?,?,?,?)')
   let revision=Date.now(), closing=false
-  const running=new Map()
+  const running=new Map(),cooldowns=new Map()
+  function clearCooldown(id){
+    const timer=cooldowns.get(id)
+    if(timer){clearTimeout(timer);cooldowns.delete(id)}
+  }
+  function scheduleCooldown(id){
+    clearCooldown(id)
+    const timer=setTimeout(()=>{cooldowns.delete(id);startWorker()},retryDelayMs)
+    cooldowns.set(id,timer)
+  }
   function state() {
     const groups={role:[],action:[],style:[]}
     for(const {id,axis,name,ordinal,prompt,refs,tags} of allAssets.all())groups[axis].push({id,...(name?{name}:{ordinal}),prompt,refs:JSON.parse(refs),...(tags && {tags:JSON.parse(tags)})})
-    return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all(),recent:recent.all(),instruction,defaultPrompt,concurrency,videoModesEnabled:supportsVideoMode(getVideoProfile())}
+    return {revision,roles:groups.role,actions:groups.action,styles:groups.style,pictures:allPics.all(),jobs:lastJobs.all().map(formatJob),recent:recent.all().map(formatJob),instruction,defaultPrompt,concurrency,videoModesEnabled:supportsVideoMode(getVideoProfile())}
   }
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');try {const value=fn();db.exec('COMMIT');return value} catch(e){db.exec('ROLLBACK');throw e}
@@ -152,17 +171,33 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
           return
         }
         if(e.terminal){input.remoteTerminal=true;saveContext.run(JSON.stringify(input),job.id)}
-        // 上游可能已计费。一次点击最多发一次请求，超时或断流后保留失败状态。
+        // 上游可能已计费。默认单次点击最多发一次请求；只有用户显式选择多次重试时才按剩余次数链式补派。
         const code=e.cause?.code??e.code
-        const reason=e.statusCode===503 || /^(?:New API |Seedance |输入图无法读取或缩放|视频处理失败)/.test(e.message) ? e.message : input?.kind==='video'?'Seedance 网络连接或本地文件处理失败。已保存的方舟任务号可继续查询；未自动重新提交。':e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
+        const baseReason=e.statusCode===503 || /^(?:New API |Seedance |输入图无法读取或缩放|视频处理失败)/.test(e.message) ? e.message : input?.kind==='video'?'Seedance 网络连接或本地文件处理失败。已保存的方舟任务号可继续查询；未自动重新提交。':e.name==='TimeoutError' ? 'New API 超时，未自动重试。' : `生成未完成：请检查网关连接、TLS 证书和本机存储。${typeof code==='string' && /^[A-Z0-9_]{1,48}$/.test(code)?`错误码：${code}。`:''}未自动重试。`
+        const nonRetryable=Boolean(e.nonRetryable || e.statusCode===503 || /^输入图无法读取或缩放/.test(e.message))
+        const plan=input?.kind!=='video' && input?.retryPlan
+        const hasMore=Boolean(plan && plan.attempt<plan.total)
+        const willRetry=!closing && hasMore && !nonRetryable
+        const cleanedReason=baseReason.replace(/[，；]?未自动重试。$/,'')
+        const reason=willRetry ? `${cleanedReason}${cleanedReason.endsWith('。')?'':'；'}即将自动第 ${plan.attempt+1}/${plan.total} 次重试。`
+          : hasMore && nonRetryable ? `${baseReason}（原样重试无法解决此错误，已停止剩余重试。）` : baseReason
         app.log.error({jobId:job.id,reason,...errorDetails(e)},'generation.failed')
-        mark.run('failed',reason,job.id)
+        let nextRetryId
+        transaction(()=>{
+          mark.run('failed',reason,job.id)
+          if(willRetry){
+            const {remoteTerminal,...snapshot}=input
+            nextRetryId=Number(enqueue.run(job.roleId,job.actionId,JSON.stringify({...snapshot,retryOf:job.id,retryPlan:{attempt:plan.attempt+1,total:plan.total}})).lastInsertRowid)
+          }
+        })
+        if(nextRetryId!==undefined && retryDelayMs>0)scheduleCooldown(nextRetryId)
       }
       revision++
   }
   function startWorker() {
     while(!closing && running.size<concurrency) {
-      const job=next.get();if(!job)break
+      const job=nextCandidates.all().find(candidate=>!cooldowns.has(candidate.id))
+      if(!job)break
       mark.run('running',null,job.id);revision++
       const controller=new AbortController()
       const task=execute(job,controller.signal).finally(()=>{running.delete(job.id);startWorker()})
@@ -196,7 +231,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
   app.post('/api/jobs/:id/cancel',async(req,reply)=>{
     const job=jobById.get(req.params.id)
     if(!job)throw invalid('任务不存在。',404)
-    if(job.status==='queued')mark.run('cancelled',null,job.id)
+    if(job.status==='queued'){clearCooldown(job.id);mark.run('cancelled',null,job.id);startWorker()}
     else if(job.status==='running'){mark.run('cancelling',null,job.id);running.get(job.id).controller.abort()}
     else if(job.status!=='cancelling'&&job.status!=='cancelled')throw invalid('任务已结束，无法取消。',409)
     revision++;return reply.send(state())
@@ -208,7 +243,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     const video=input.kind==='video'
     const outputFile=video&&row.file&&join(media,mp4Of(row.file))
     const videoOutput=input.videoOutput??(outputFile&&existsSync(outputFile)?await probe(outputFile,'mov'):undefined)
-    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf,variantOf:input.variantOf,...(video&&{videoPrompt:videoPrompt(input.content),videoMode:input.videoMode??(supportsVideoMode(input.profile)?'reference':undefined),videoParams:input.videoParams,videoOutput,videoSources:input.videoSources,remoteId:row.remoteId,resumable:!!row.remoteId&&row.status==='failed'&&!input.remoteTerminal})}
+    if(input.content)return {exact:true,content:sentContent(input),model:input.model,toolModel:input.toolModel,template:input.template,style:input.style,imageLabels:input.imageLabels,retryOf:input.retryOf,retryPlan:input.retryPlan,variantOf:input.variantOf,...(video&&{videoPrompt:videoPrompt(input.content),videoMode:input.videoMode??(supportsVideoMode(input.profile)?'reference':undefined),videoParams:input.videoParams,videoOutput,videoSources:input.videoSources,remoteId:row.remoteId,resumable:!!row.remoteId&&row.status==='failed'&&!input.remoteTerminal})}
     // 旧任务没有保存组装后的请求，只展示当时确实记录的素材和文字。
     const content=[]
     if(input.instruction)content.push({type:'input_text',text:input.instruction})
@@ -323,12 +358,15 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     return job
   }
   app.post('/api/jobs/:id/retry',async(req,reply)=>{
+    const rawAttempts=req.body?.maxAttempts===undefined?1:req.body.maxAttempts
+    if(!Number.isSafeInteger(rawAttempts)||rawAttempts<1||rawAttempts>maxRetryAttempts)throw invalid(`重试次数必须是 1 到 ${maxRetryAttempts} 之间的整数。`)
     transaction(()=>{
       const job=retrySource(req.params.id),input=JSON.parse(job.input)
       if(!input.content)throw invalid('旧任务未保存完整请求，请使用当前素材调整后生成。',409)
+      if(input.kind==='video'&&rawAttempts>1)throw invalid('视频任务暂不支持多次自动重试，请选择 1 次。')
       config(input.kind)
-      const {remoteTerminal,...snapshot}=input
-      const {lastInsertRowid}=enqueue.run(job.roleId,job.actionId,JSON.stringify({...snapshot,retryOf:job.id}))
+      const {remoteTerminal,retryPlan:_oldPlan,...snapshot}=input
+      const {lastInsertRowid}=enqueue.run(job.roleId,job.actionId,JSON.stringify({...snapshot,retryOf:job.id,...(rawAttempts>1&&{retryPlan:{attempt:1,total:rawAttempts}})}))
       if(job.remoteId&&!remoteTerminal)setRemote.run(job.remoteId,lastInsertRowid)
     })
     revision++;startWorker();reply.code(202);return state()
@@ -378,7 +416,7 @@ export function createApp({directory,dist,config,getVideoProfile,loginToken,conc
     if(!pic)throw invalid('图片已不存在。',404)
     db.prepare('DELETE FROM pictures WHERE id=?').run(req.params.id);revision++;discard(isGif(pic.file)?[pic.file,mp4Of(pic.file)]:[pic.file]);return state()
   })
-  app.addHook('onClose',async()=>{closing=true;stopping.abort();await Promise.all(Array.from(running.values(),worker=>worker.task));await resizer.destroy();db.close()})
+  app.addHook('onClose',async()=>{closing=true;for(const timer of cooldowns.values())clearTimeout(timer);cooldowns.clear();stopping.abort();await Promise.all(Array.from(running.values(),worker=>worker.task));await resizer.destroy();db.close()})
   return {app,resume(){
     // 已取到方舟任务号只续查；创建结果未知时不能安全地重复计费请求。
     db.exec("UPDATE jobs SET status='cancelled' WHERE status='cancelling'")
